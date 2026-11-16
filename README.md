@@ -2,135 +2,92 @@
 
 ![logo](images/5BEF9730-C540-43A6-BF39-1342B8281EF5.png)
 
-A simple console chat application written in Python.
+A chat that lives in your terminal. One server, as many clients as you want, no accounts, no websites. Start the server, send your friends the IP, and you're talking.
 
-The application uses a client-server architecture. Multiple clients can connect to one server and exchange messages and files through the terminal.
+Messages and files are encrypted with a shared password, so the server only sees random bytes.
 
-## Features
+## What it can do
 
-* TCP client-server communication
-* Multiple users
-* Usernames
-* Group chat
-* File transfer
-* Terminal-based interface
-* Simple Python implementation
+* group chat with colored nicks and timestamps
+* private messages: `/w Bob hey`
+* IRC-style actions: `/me is typing furiously`
+* dice: `/roll` or `/roll 20`
+* file transfer up to 500 MB: `/file ~/cat.png`
+* change your nick on the fly: `/nick`
+* `@nick` in a message highlights it and beeps for that person
+* new users see the last 30 messages when they join
+* incoming messages never mess up the line you're typing
+* stealth mode, see below
 
-## How It Works
+## Quick start
 
-The project consists of two main parts:
-
-```text
-             ┌──────────────┐
-             │    Server    │
-             │   Port 5000  │
-             └──────┬───────┘
-                    │
-          ┌─────────┼─────────┐
-          │         │         │
-          ▼         ▼         ▼
-       Client    Client    Client
-```
-
-### Server
-
-The server listens for incoming TCP connections on port `5000`.
-
-When a client connects:
-
-1. The server asks for a username.
-2. The username is saved on the server.
-3. The client joins the chat.
-4. The server receives messages from the client.
-5. Messages are sent to the other connected users.
-6. When a client disconnects, the server notifies the other users.
-
-The server can handle multiple clients at the same time using Python threads.
-
-### Client
-
-The client connects to the server using its IP address.
-
-After connecting:
-
-1. The client enters a username.
-2. A separate thread listens for incoming messages.
-3. The main thread waits for user input.
-4. Normal text is sent to the server.
-5. The server broadcasts the message to other clients.
-
-This allows the client to send and receive messages at the same time.
-
-## File Transfer
-
-Files can also be sent through the chat.
-
-Use:
-
-```text
-/file path/to/file
-```
-
-For example:
-
-```text
-/file ./test.txt
-```
-
-The client sends information about the file to the server and then sends the file data.
-
-The server receives the file and stores it in its storage directory.
-
-## Requirements
-
-* Python 3
-* Network connection
-* TCP port `5000`
-
-Install dependencies:
+You need Python 3.8+ and one package:
 
 ```bash
 pip install -r requirements.txt
 ```
 
-## Usage
-
-### Start the server
+Server:
 
 ```bash
 python server.py
 ```
 
-The server will start listening for connections.
-
-### Start a client
+Client:
 
 ```bash
-python client.py
+python client.py 192.168.1.10 -n Alice
 ```
 
-Enter the server IP address and your username.
+It asks for the chat password. Everyone must use the same one, otherwise you'll just see "could not decrypt". To skip the prompt: `CHAT_PASSWORD=secret python client.py ...`
 
-For example:
+Default port is 5000, change it with `-p`. Works on a local network or over Tailscale.
 
-```text
-Server IP: x.x.x.x
-Username: user
+## Commands
+
+| Command | What it does |
+|---|---|
+| `/file <path>` | send a file to everyone |
+| `/w <nick> <text>` | private message |
+| `/me <text>` | action |
+| `/roll [N]` | roll a die, d6 by default |
+| `/nick <nick>` | change nick |
+| `/users` | who's online |
+| `/clear` | clear the screen |
+| `/b` | boss mode |
+| `/stealth` | toggle stealth mode |
+| `/exit` | leave |
+
+Want to send a message that starts with `/`? Use two: `//hello`.
+Received files go to `downloads/`. Existing files are never overwritten.
+
+## Stealth mode
+
+For when the screen shouldn't look like a chat.
+
+```bash
+python client.py 192.168.1.10 -n Alice --stealth
 ```
 
-## Network
+* no colors, no symbols, no beeps
+* the prompt looks like a plain shell (`$ `)
+* the terminal title is set to `bash`
+* the startup output is a single word: `connected`
 
-The server uses:
+**Boss mode.** Press `Ctrl+C` (or type `/b`) and the screen is wiped, scrollback included, and replaced with a fake test run. Anything you type there gets `command not found`. Messages that arrive meanwhile are held back silently. Press `Ctrl+C` or type `/b` again to get everything back. Use `Ctrl+D` or `/exit` to actually quit.
 
-```text
-Protocol: TCP
-Port: 5000
-```
+You can also switch stealth on and off during a chat with `/stealth`.
 
-Clients must be able to reach the server over the network.
+It's a screen disguise, not hiding from the network. Traffic is still visible as a connection to your server.
 
-The application can be used on a local network or through a VPN/network such as Tailscale.
+## How it works
+
+* `server.py` accepts clients (one thread each), checks nicks and relays frames. The server sets the sender's name, so nobody can pretend to be someone else.
+* `client.py` listens to the server in one thread and reads your input in another.
+* `protocol.py` has the frame format and the key derivation (PBKDF2 + Fernet).
+
+History lives in the server's memory and is encrypted too. Restart the server and it's gone.
 
 ## License
 
-This project is licensed under the MIT License.
+MIT

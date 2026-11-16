@@ -1,146 +1,403 @@
+import argparse
+import getpass
+import json
+import os
+import random
 import socket
-import threading
 import sys
-from cryptography.fernet import Fernet
+import threading
+import uuid
+from datetime import datetime
 
-SECRET_KEY = b'12345678901234567890123456789012='  # Замените на общий ключ
-cipher = Fernet(SECRET_KEY)
+from cryptography.fernet import InvalidToken
 
-PORT = 5000
-
-SERVER_IP = input("Введите IP сервера: ").strip()
-
-client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+from protocol import (
+    CHUNK_SIZE,
+    DEFAULT_PORT,
+    MAX_FILE_SIZE,
+    MAX_NICK_LEN,
+    ProtocolError,
+    make_cipher,
+    read_frame,
+    send_frame,
+)
 
 try:
-    client.connect((SERVER_IP, PORT))
-except Exception as e:
-    print(f"[!] Ошибка подключения: {e}")
-    sys.exit(1)
+    import readline
+except ImportError:
+    readline = None
+
+if os.name == "nt":
+    os.system("")
+
+DOWNLOAD_DIR = "downloads"
+USE_COLOR = sys.stdout.isatty()
+FAKE_SCREEN = """\
+$ python -m pytest -q
+.................................................. [ 52%]
+............................................... [100%]
+97 passed in 6.82s
+"""
+NICK_COLORS = [31, 32, 33, 34, 35, 36, 91, 92, 93, 94, 95, 96]
+print_lock = threading.Lock()
 
 
-def recv_exact(sock, size):
-    data = b""
-
-    while len(data) < size:
-        chunk = sock.recv(size - len(data))
-
-        if not chunk:
-            return None
-
-        data += chunk
-
-    return data
+class State:
+    stealth = False
+    hidden = False
+    missed = []
 
 
-def receive_messages():
-    while True:
+def colors_on():
+    return USE_COLOR and not State.stealth
+
+
+def sym(fancy, plain):
+    return plain if State.stealth else fancy
+
+
+def prompt():
+    return "$ " if State.stealth or State.hidden else "> "
+
+
+def set_title(text):
+    if USE_COLOR:
+        sys.stdout.write(f"\033]0;{text}\007")
+        sys.stdout.flush()
+
+
+def set_stealth(on):
+    State.stealth = on
+    set_title("bash" if on else "Console Chat")
+
+HELP = """\
+/file <путь> - отправить файл всем
+/w <ник> <текст> - личка
+/me <текст> - действие, как в IRC
+/roll [N] - бросить кубик, по умолчанию d6
+/nick <ник> - сменить ник
+/users - кто онлайн
+/clear - очистить экран
+/b - режим босса: экран заменяется фейковым выводом (то же на Ctrl+C)
+/stealth - вкл/выкл скрытный режим: без цветов, значков и писка
+/exit - выйти
+@ник в тексте подсветит сообщение у адресата
+//текст - сообщение, которое начинается со слеша"""
+
+
+def paint(text, code):
+    return f"\033[{code}m{text}\033[0m" if colors_on() else text
+
+
+def nick_color(nick):
+    return NICK_COLORS[sum(nick.encode("utf-8")) % len(NICK_COLORS)]
+
+
+def stamp(ts=None):
+    moment = datetime.fromtimestamp(ts) if ts else datetime.now()
+    return paint(moment.strftime("%H:%M:%S" if State.stealth else "%H:%M"), 90)
+
+
+def out(text, bell=False):
+    with print_lock:
+        if State.hidden:
+            State.missed.append(text)
+            return
+        buf = readline.get_line_buffer() if readline and USE_COLOR else ""
+        clear = "\r\033[K" if USE_COLOR else ""
+        sound = chr(7) if bell and colors_on() else ""
+        sys.stdout.write(f"{clear}{text}{sound}\n")
+        if USE_COLOR:
+            sys.stdout.write(prompt() + buf)
+        sys.stdout.flush()
+
+
+def human_size(size):
+    for unit in ("Б", "КБ", "МБ", "ГБ"):
+        if size < 1024 or unit == "ГБ":
+            return f"{size:.0f} {unit}" if unit == "Б" else f"{size:.1f} {unit}"
+        size /= 1024
+
+
+def safe_path(name):
+    name = os.path.basename(str(name).replace("\\", "/")) or "file"
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    base, ext = os.path.splitext(name)
+    path, n = os.path.join(DOWNLOAD_DIR, name), 1
+    while os.path.exists(path):
+        path = os.path.join(DOWNLOAD_DIR, f"{base} ({n}){ext}")
+        n += 1
+    return path
+
+
+class ChatClient:
+    def __init__(self, sock, cipher, nick):
+        self.sock = sock
+        self.cipher = cipher
+        self.nick = nick
+        self.incoming = {}
+        self.send_lock = threading.Lock()
+
+    def send(self, header, payload=b""):
+        with self.send_lock:
+            send_frame(self.sock, header, payload)
+
+    def receive_loop(self):
         try:
-
-            request = recv_exact(client, 8)
-
-            if not request:
-                print("\n[!] Сервер отключил соединение.")
-                break
-
-            if request == b"NICK_REQ":
-                nickname = input("Введите ваш никнейм: ").strip()
-
-                if not nickname:
-                    nickname = "Anonymous"
-
-                client.sendall(nickname.encode("utf-8"))
-
-                print(f"[*] Вы вошли как {nickname}")
-                print("[*] Можно писать сообщения.")
-                print()
-                
-                threading.Thread(
-                    target=message_loop,
-                    daemon=True
-                ).start()
-
-            elif request == b"FULL":
-                print("[!] Чат заполнен.")
-                client.close()
-                sys.exit(0)
-
-            else:
-                header_len_bytes = request[:4]
-
-                if len(header_len_bytes) < 4:
+            while True:
+                frame = read_frame(self.sock)
+                if frame is None:
                     break
+                self.dispatch(*frame)
+        except (ProtocolError, OSError):
+            pass
+        out(paint("[!] Соединение с сервером потеряно.", 91))
+        os._exit(1)
 
-                header_len = int.from_bytes(header_len_bytes, "big")
+    def dispatch(self, header, payload):
+        kind = header.get("t")
+        if kind == "sys":
+            self.on_system(header, payload)
+        elif kind == "msg":
+            self.on_message(header, payload)
+        elif kind == "nick_ok":
+            self.nick = header.get("nick", self.nick)
+        elif kind in ("fstart", "fchunk", "fend"):
+            self.on_file(kind, header.get("from", "?"), str(header.get("id")), payload)
 
-                remaining = request[4:]
+    def on_system(self, header, payload):
+        text = payload.decode("utf-8", "replace")
+        colors = {"join": 92, "leave": 91, "error": 91, "rename": 93}
+        out(f"{stamp()} {paint(sym('•', '-') + ' ' + text, colors.get(header.get('kind'), 90))}")
+        if header.get("kind") == "leave":
+            self.drop_incoming(header.get("nick"))
 
-                if len(remaining) < header_len:
-                    extra = recv_exact(
-                        client,
-                        header_len - len(remaining)
-                    )
-
-                    if extra is None:
-                        break
-
-                    header_bytes = remaining + extra
-                else:
-                    header_bytes = remaining[:header_len]
-
-                header = header_bytes.decode("utf-8")
-
-                if header.startswith("TEXT:"):
-                    msg_len = int(header.split(":")[1])
-
-                    encrypted_msg = recv_exact(client, msg_len)
-
-                    if encrypted_msg is None:
-                        break
-
-                    try:
-                        message = cipher.decrypt(encrypted_msg).decode("utf-8")
-                        print(message)
-                    except Exception:
-                        print("[!] Не удалось расшифровать сообщение.")
-
-        except Exception as e:
-            print(f"\n[!] Ошибка при получении: {e}")
-            break
-
-
-def message_loop():
-    while True:
+    def on_message(self, header, payload):
+        sender = header.get("from", "?")
         try:
-            message = input("> ")
+            text = self.cipher.decrypt(payload).decode("utf-8")
+        except (InvalidToken, UnicodeDecodeError):
+            out(paint(f"[!] Не удалось расшифровать сообщение от {sender}. Пароль точно тот же?", 91))
+            return
+        who = paint(sender, nick_color(sender))
+        when = stamp(header.get("ts"))
+        mention = f"@{self.nick}".lower() in text.lower()
+        if header.get("pm"):
+            out(f"{when} {paint('[лс]', 95)} {who}: {text}", bell=True)
+        elif header.get("k") == "me":
+            out(f"{when} {paint('*', 93)} {who} {text}", bell=mention)
+        elif header.get("h"):
+            out(paint(f"{when} {sender}: {text}", 90))
+        elif mention:
+            out(f"{when} {who}: {paint(text, '1;93')}", bell=True)
+        else:
+            out(f"{when} {who}: {text}")
 
-            if not message:
+    def on_file(self, kind, sender, tid, payload):
+        try:
+            if kind == "fstart":
+                meta = json.loads(self.cipher.decrypt(payload))
+                path = safe_path(meta["name"])
+                size = int(meta["size"])
+                self.incoming[tid] = {"from": sender, "path": path, "got": 0, "fh": open(path, "wb")}
+                who = paint(sender, nick_color(sender))
+                out(f"{stamp()} {paint(sym('⇩', '<'), 96)} {who} шлёт {meta['name']} ({human_size(size)})")
+            elif kind == "fchunk" and tid in self.incoming:
+                state = self.incoming[tid]
+                data = self.cipher.decrypt(payload)
+                state["got"] += len(data)
+                if state["got"] > MAX_FILE_SIZE:
+                    raise ValueError("файл слишком большой")
+                state["fh"].write(data)
+            elif kind == "fend" and tid in self.incoming:
+                state = self.incoming.pop(tid)
+                state["fh"].close()
+                out(f"{stamp()} {paint(sym('✔', 'ok'), 92)} Сохранено: {paint(state['path'], 96)}", bell=True)
+        except Exception as exc:
+            self.drop_incoming(sender, tid)
+            out(paint(f"[!] Ошибка приёма файла от {sender}: {exc}", 91))
+
+    def drop_incoming(self, sender=None, tid=None):
+        for key in list(self.incoming):
+            state = self.incoming[key]
+            if key == tid or (tid is None and state["from"] == sender):
+                state["fh"].close()
+                try:
+                    os.remove(state["path"])
+                except OSError:
+                    pass
+                del self.incoming[key]
+
+    def send_text(self, text, kind="msg", to=None):
+        header = {"t": "msg", "k": kind}
+        if to:
+            header["to"] = to
+        self.send(header, self.cipher.encrypt(text.encode("utf-8")))
+
+    def send_file(self, path):
+        path = os.path.expanduser(path.strip().strip('"'))
+        if not os.path.isfile(path):
+            out(paint(f"[!] Файл не найден: {path}", 91))
+            return
+        size = os.path.getsize(path)
+        if size > MAX_FILE_SIZE:
+            out(paint(f"[!] Файл слишком большой, максимум {human_size(MAX_FILE_SIZE)}.", 91))
+            return
+        name, tid = os.path.basename(path), uuid.uuid4().hex[:16]
+        meta = json.dumps({"name": name, "size": size}).encode("utf-8")
+        self.send({"t": "fstart", "id": tid}, self.cipher.encrypt(meta))
+        sent = 0
+        with open(path, "rb") as fh:
+            while chunk := fh.read(CHUNK_SIZE):
+                self.send({"t": "fchunk", "id": tid}, self.cipher.encrypt(chunk))
+                sent += len(chunk)
+                if USE_COLOR and size and not State.hidden:
+                    with print_lock:
+                        sys.stdout.write(f"\r\033[K{name}: {sent * 100 // size}%")
+                        sys.stdout.flush()
+        self.send({"t": "fend", "id": tid})
+        out(f"{stamp()} {paint(sym('⇧', '>'), 96)} {paint(name, 96)} ({human_size(size)}) отправлен")
+
+    def command(self, cmd, arg):
+        if cmd == "/help":
+            out(HELP)
+        elif cmd == "/users":
+            self.send({"t": "users"})
+        elif cmd == "/clear":
+            sys.stdout.write("\033[2J\033[H" if USE_COLOR else "")
+        elif cmd in ("/b", "/boss"):
+            self.toggle_hidden()
+        elif cmd == "/stealth":
+            set_stealth(not State.stealth)
+        elif cmd == "/file":
+            if arg:
+                self.send_file(arg)
+            else:
+                out("Использование: /file <путь>")
+        elif cmd == "/nick":
+            if arg:
+                self.send({"t": "nick", "nick": arg})
+            else:
+                out("Использование: /nick <ник>")
+        elif cmd == "/me":
+            if not arg:
+                return out("Использование: /me <текст>")
+            self.send_text(arg, "me")
+            out(f"{stamp()} {paint('*', 93)} {paint(self.nick, nick_color(self.nick))} {arg}")
+        elif cmd == "/roll":
+            sides = int(arg) if arg.isdigit() and 2 <= int(arg) <= 1000 else 6
+            text = f"бросает d{sides} и выбивает {random.randint(1, sides)}"
+            self.send_text(text, "me")
+            out(f"{stamp()} {paint('*', 93)} {paint(self.nick, nick_color(self.nick))} {text}")
+        elif cmd == "/w":
+            to, _, text = arg.partition(" ")
+            if not to or not text.strip():
+                return out("Использование: /w <ник> <текст>")
+            self.send_text(text.strip(), to=to)
+            out(f"{stamp()} {paint('[лс → ' + to + ']', 95)} {text.strip()}")
+        else:
+            out(paint(f"[!] Неизвестная команда {cmd}, список: /help", 91))
+
+    def toggle_hidden(self):
+        with print_lock:
+            if State.hidden:
+                State.hidden = False
+                sys.stdout.write("\033[3J\033[2J\033[H")
+                for text in State.missed:
+                    sys.stdout.write(text + "\n")
+                State.missed.clear()
+            else:
+                State.hidden = True
+                sys.stdout.write("\033[3J\033[2J\033[H" + FAKE_SCREEN)
+            sys.stdout.flush()
+
+    def input_loop(self):
+        while True:
+            try:
+                line = input(prompt() if USE_COLOR else "").strip()
+            except EOFError:
+                break
+            except KeyboardInterrupt:
+                sys.stdout.write("\n")
+                self.toggle_hidden()
                 continue
+            if not line:
+                continue
+            if State.hidden:
+                if line.lower() in ("/b", "/boss"):
+                    self.toggle_hidden()
+                else:
+                    sys.stdout.write(f"bash: {line.split()[0]}: command not found\n")
+                continue
+            if USE_COLOR:
+                sys.stdout.write("\033[F\033[K")
+            cmd, _, arg = line.partition(" ")
+            try:
+                if cmd.lower() == "/exit":
+                    break
+                if line.startswith("/") and not line.startswith("//"):
+                    self.command(cmd.lower(), arg.strip())
+                else:
+                    text = line[1:] if line.startswith("//") else line
+                    self.send_text(text)
+                    out(f"{stamp()} {paint('Вы', 1)}: {text}")
+            except OSError:
+                out(paint("[!] Не удалось отправить, соединение потеряно.", 91))
+                break
+        self.sock.close()
 
-            if message.lower() == "/exit":
-                client.close()
-                sys.exit(0)
 
-            encrypted_message = cipher.encrypt(
-                message.encode("utf-8")
-            )
+def connect_and_login(host, port, nick):
+    try:
+        sock = socket.create_connection((host, port), timeout=10)
+    except OSError as exc:
+        sys.exit(f"[!] Не удалось подключиться к {host}:{port}: {exc}")
+    sock.settimeout(None)
+    while True:
+        if not nick:
+            nick = input("Ваш ник: ").strip()
+        send_frame(sock, {"t": "hello", "nick": nick})
+        frame = read_frame(sock)
+        if frame is None:
+            sys.exit("[!] Сервер закрыл соединение.")
+        header = frame[0]
+        if header.get("t") == "hello_ok":
+            return sock, nick, header.get("users", [])
+        if header.get("t") == "full":
+            sys.exit("[!] Чат заполнен.")
+        print(paint(f"[!] {header.get('reason', 'Ник не принят.')}", 91))
+        nick = None
 
-            header = f"TEXT:{len(encrypted_message)}".encode("utf-8")
-            header_len = len(header).to_bytes(4, "big")
 
-            packet = header_len + header + encrypted_message
+def main():
+    parser = argparse.ArgumentParser(description="Клиент Console_chat")
+    parser.add_argument("host", nargs="?")
+    parser.add_argument("-p", "--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("-n", "--nick")
+    parser.add_argument("-s", "--stealth", action="store_true")
+    args = parser.parse_args()
+    if args.stealth:
+        set_stealth(True)
+    else:
+        print(paint("═══ Console Chat ═══", 96))
+    host = args.host or input("IP сервера: ").strip()
+    password = os.environ.get("CHAT_PASSWORD") or getpass.getpass("Пароль чата: ")
+    if args.nick and len(args.nick) > MAX_NICK_LEN:
+        sys.exit(f"[!] Ник слишком длинный, максимум {MAX_NICK_LEN}.")
+    sock, nick, users = connect_and_login(host, args.port, args.nick)
+    client = ChatClient(sock, make_cipher(password), nick)
+    others = [u for u in users if u != nick]
+    if State.stealth:
+        print("connected")
+    else:
+        print(paint(f"[*] Вы вошли как {nick}", 92))
+        print(f"[*] Онлайн: {', '.join(others) if others else 'пока никого'}")
+        print("[*] /help покажет все команды\n")
+    threading.Thread(target=client.receive_loop, daemon=True).start()
+    client.input_loop()
+    if not State.stealth:
+        print(paint("Пока!", 90))
 
-            client.sendall(packet)
 
-        except (BrokenPipeError, ConnectionResetError):
-            print("\n[!] Соединение с сервером потеряно.")
-            break
-
-        except EOFError:
-            break
-
-        except Exception as e:
-            print(f"[!] Ошибка отправки: {e}")
-            break
-
-receive_messages()
+if __name__ == "__main__":
+    main()
