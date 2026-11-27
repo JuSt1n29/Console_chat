@@ -74,7 +74,9 @@ python client.py 192.168.1.10 -n Alice --stealth
 * the terminal title is set to `bash`
 * the startup output is a single word: `connected`
 
-**Boss mode.** Press `Ctrl+C` (or type `/b`) and the screen is wiped, scrollback included, and replaced with a fake test run. Anything you type there gets `command not found`. Messages that arrive meanwhile are held back silently. Press `Ctrl+C` or type `/b` again to get everything back. Use `Ctrl+D` or `/exit` to actually quit.
+**Boss mode.** Press `Ctrl+\` (or type `/b`) and the screen is wiped, scrollback included, and replaced with a fake test run. Anything you type there gets `command not found`. Messages that arrive meanwhile are held back silently. Press `Ctrl+\` or type `/b` again to get everything back. `Ctrl+\` doesn't exist on Windows, use `/b` there.
+
+`Ctrl+C`, `Ctrl+D` and `/exit` quit the chat.
 
 You can also switch stealth on and off during a chat with `/stealth`.
 
@@ -87,6 +89,9 @@ It's a screen disguise, not hiding from the network. Traffic is still visible as
 * `protocol.py` has the frame format and the key derivation (PBKDF2 + Fernet).
 
 History lives in the server's memory and is encrypted too. Restart the server and it's gone.
+
+* The server pings every client every 10 s and drops anyone silent for 35 s (closed laptop, dead network, `Ctrl+Z`). A nick held by a dead connection is freed when someone tries to take it.
+* A text message is limited to 1 MiB. Anything bigger: use `/file`, which streams in chunks up to 500 MB.
 
 ## License
 

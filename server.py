@@ -8,7 +8,10 @@ from datetime import datetime
 from protocol import (
     DEFAULT_PORT,
     HISTORY_SIZE,
+    IDLE_TIMEOUT,
     MAX_NICK_LEN,
+    PING_INTERVAL,
+    PROBE_WAIT,
     ProtocolError,
     pack_frame,
     read_frame,
@@ -17,6 +20,7 @@ from protocol import (
 
 MAX_CLIENTS = 25
 FILE_TYPES = {"fstart", "fchunk", "fend"}
+PING_FRAME = pack_frame({"t": "ping"})
 
 
 def log(text):
@@ -29,6 +33,27 @@ class Client:
         self.address = address
         self.nick = None
         self.lock = threading.Lock()
+        self.last_seen = time.monotonic()
+        self.evicted = False
+
+    def touch(self):
+        self.last_seen = time.monotonic()
+
+    def ping(self):
+        """Не блокируемся на зависшем клиенте: если сокет занят, пропускаем этот раунд."""
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            data = PING_FRAME
+            sent = self.sock.send(data, getattr(socket, "MSG_DONTWAIT", 0))
+            if sent < len(data):
+                self.sock.sendall(data[sent:])
+        except (BlockingIOError, InterruptedError):
+            pass
+        except OSError:
+            pass
+        finally:
+            self.lock.release()
 
     def send(self, data):
         with self.lock:
@@ -42,6 +67,11 @@ class Client:
         self.send(pack_frame({"t": "sys", "kind": kind}, text.encode("utf-8")))
 
     def close(self):
+        # shutdown будит поток, который висит в recv() на этом сокете
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         try:
             self.sock.close()
         except OSError:
@@ -84,23 +114,54 @@ class ChatServer:
             return "В нике нельзя пробелы и странные символы."
         return None
 
+    def is_alive(self, other):
+        """Пингуем владельца ника и ждём любой кадр в ответ."""
+        before = other.last_seen
+        other.ping()
+        deadline = time.monotonic() + PROBE_WAIT
+        while time.monotonic() < deadline:
+            if other.last_seen > before:
+                return True
+            time.sleep(0.1)
+        return False
+
+    def evict(self, other):
+        other.evicted = True
+        with self.lock:
+            if other.nick and self.clients.get(other.nick) is other:
+                del self.clients[other.nick]
+        log(f"[x] {other.nick}: нет ответа, ник освобождён")
+        other.close()
+
+    def claim_nick(self, client, nick):
+        """None, если ник занят за client, иначе текст ошибки. Для переполнения вернёт 'full'."""
+        for _ in range(2):
+            with self.lock:
+                holder = self.clients.get(nick)
+                if holder is None:
+                    if len(self.clients) >= MAX_CLIENTS:
+                        return "full"
+                    client.nick = nick
+                    self.clients[nick] = client
+                    return None
+            if self.is_alive(holder):
+                return "Этот ник уже занят."
+            self.evict(holder)
+        return "Этот ник уже занят."
+
     def handshake(self, client):
         while True:
             frame = read_frame(client.sock)
             if frame is None or frame[0].get("t") != "hello":
                 return False
+            client.touch()
             nick = frame[0].get("nick")
             error = self.check_nick(nick)
             if error is None:
-                with self.lock:
-                    if len(self.clients) >= MAX_CLIENTS:
-                        send_frame(client.sock, {"t": "full"})
-                        return False
-                    if nick in self.clients:
-                        error = "Этот ник уже занят."
-                    else:
-                        client.nick = nick
-                        self.clients[nick] = client
+                error = self.claim_nick(client, nick)
+                if error == "full":
+                    send_frame(client.sock, {"t": "full"})
+                    return False
             if error is None:
                 client.send(pack_frame({"t": "hello_ok", "nick": nick, "users": self.user_list()}))
                 for old in list(self.history):
@@ -153,8 +214,11 @@ class ChatServer:
                 frame = read_frame(client.sock)
                 if frame is None:
                     break
+                client.touch()
                 header, payload = frame
                 kind = header.get("t")
+                if kind == "bye":
+                    break
                 if kind == "msg":
                     self.on_message(client, header, payload)
                 elif kind in FILE_TYPES:
@@ -166,7 +230,9 @@ class ChatServer:
                     self.on_nick(client, header.get("nick"))
                 elif kind == "users":
                     client.info("Онлайн: " + ", ".join(self.user_list()))
-        except (ProtocolError, OSError):
+        except ProtocolError as exc:
+            client.info(f"Ошибка протокола: {exc}", "error")
+        except OSError:
             pass
         finally:
             self.remove(client)
@@ -179,15 +245,33 @@ class ChatServer:
             else:
                 nick = None
         client.close()
-        if nick:
+        if nick and not client.evicted:
             log(f"[-] {nick} отключился")
             self.system(f"{nick} покинул чат.", "leave", nick=nick)
 
+    def watchdog(self):
+        """Раз в PING_INTERVAL пингует всех и выкидывает тех, кто молчит дольше IDLE_TIMEOUT."""
+        while True:
+            time.sleep(PING_INTERVAL)
+            now = time.monotonic()
+            with self.lock:
+                clients = list(self.clients.values())
+            for c in clients:
+                if now - c.last_seen > IDLE_TIMEOUT:
+                    log(f"[!] {c.nick}: тишина больше {IDLE_TIMEOUT} с, отключаю")
+                    c.close()
+                else:
+                    c.ping()
+
     def serve(self):
+        threading.Thread(target=self.watchdog, daemon=True).start()
         log(f"Сервер запущен на порту {self.port}. Максимум клиентов: {MAX_CLIENTS}")
         while True:
             sock, address = self.sock.accept()
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            for name, value in (("TCP_KEEPIDLE", 30), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3)):
+                if hasattr(socket, name):
+                    sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
             client = Client(sock, address)
             threading.Thread(target=self.handle, args=(client,), daemon=True).start()
 

@@ -3,6 +3,7 @@ import getpass
 import json
 import os
 import random
+import signal
 import socket
 import sys
 import threading
@@ -16,6 +17,7 @@ from protocol import (
     DEFAULT_PORT,
     MAX_FILE_SIZE,
     MAX_NICK_LEN,
+    MAX_TEXT_BYTES,
     ProtocolError,
     make_cipher,
     read_frame,
@@ -40,6 +42,10 @@ $ python -m pytest -q
 """
 NICK_COLORS = [31, 32, 33, 34, 35, 36, 91, 92, 93, 94, 95, 96]
 print_lock = threading.Lock()
+
+
+class BossKey(Exception):
+    """Ctrl+\\ нажат: переключить режим босса."""
 
 
 class State:
@@ -78,9 +84,9 @@ HELP = """\
 /nick <ник> - сменить ник
 /users - кто онлайн
 /clear - очистить экран
-/b - режим босса: экран заменяется фейковым выводом (то же на Ctrl+C)
+/b - режим босса: экран заменяется фейковым выводом (то же на Ctrl+\\)
 /stealth - вкл/выкл скрытный режим: без цветов, значков и писка
-/exit - выйти
+/exit - выйти (Ctrl+C и Ctrl+D тоже)
 @ник в тексте подсветит сообщение у адресата
 //текст - сообщение, которое начинается со слеша"""
 
@@ -137,6 +143,7 @@ class ChatClient:
         self.nick = nick
         self.incoming = {}
         self.send_lock = threading.Lock()
+        self.closing = False
 
     def send(self, header, payload=b""):
         with self.send_lock:
@@ -151,6 +158,8 @@ class ChatClient:
                 self.dispatch(*frame)
         except (ProtocolError, OSError):
             pass
+        if self.closing:
+            return
         out(paint("[!] Соединение с сервером потеряно.", 91))
         os._exit(1)
 
@@ -160,6 +169,11 @@ class ChatClient:
             self.on_system(header, payload)
         elif kind == "msg":
             self.on_message(header, payload)
+        elif kind == "ping":
+            try:
+                self.send({"t": "pong"})
+            except (OSError, ProtocolError):
+                pass
         elif kind == "nick_ok":
             self.nick = header.get("nick", self.nick)
         elif kind in ("fstart", "fchunk", "fend"):
@@ -228,11 +242,32 @@ class ChatClient:
                     pass
                 del self.incoming[key]
 
+    def close(self):
+        """Сообщаем серверу, что уходим, и закрываем сокет, чтобы ник сразу освободился."""
+        if self.closing:
+            return
+        self.closing = True
+        try:
+            self.send({"t": "bye"})
+        except (OSError, ProtocolError):
+            pass
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+
     def send_text(self, text, kind="msg", to=None):
+        raw = text.encode("utf-8")
+        if len(raw) > MAX_TEXT_BYTES:
+            raise ProtocolError(
+                f"сообщение слишком большое ({human_size(len(raw))}), максимум {human_size(MAX_TEXT_BYTES)}. "
+                "Для больших данных используй /file"
+            )
         header = {"t": "msg", "k": kind}
         if to:
             header["to"] = to
-        self.send(header, self.cipher.encrypt(text.encode("utf-8")))
+        self.send(header, self.cipher.encrypt(raw))
 
     def send_file(self, path):
         path = os.path.expanduser(path.strip().strip('"'))
@@ -315,24 +350,17 @@ class ChatClient:
         while True:
             try:
                 line = input(prompt() if USE_COLOR else "").strip()
-            except EOFError:
-                break
-            except KeyboardInterrupt:
-                sys.stdout.write("\n")
-                self.toggle_hidden()
-                continue
-            if not line:
-                continue
-            if State.hidden:
-                if line.lower() in ("/b", "/boss"):
-                    self.toggle_hidden()
-                else:
-                    sys.stdout.write(f"bash: {line.split()[0]}: command not found\n")
-                continue
-            if USE_COLOR:
-                sys.stdout.write("\033[F\033[K")
-            cmd, _, arg = line.partition(" ")
-            try:
+                if not line:
+                    continue
+                if State.hidden:
+                    if line.lower() in ("/b", "/boss"):
+                        self.toggle_hidden()
+                    else:
+                        sys.stdout.write(f"bash: {line.split()[0]}: command not found\n")
+                    continue
+                if USE_COLOR:
+                    sys.stdout.write("\033[F\033[K")
+                cmd, _, arg = line.partition(" ")
                 if cmd.lower() == "/exit":
                     break
                 if line.startswith("/") and not line.startswith("//"):
@@ -341,10 +369,17 @@ class ChatClient:
                     text = line[1:] if line.startswith("//") else line
                     self.send_text(text)
                     out(f"{stamp()} {paint('Вы', 1)}: {text}")
+            except (EOFError, KeyboardInterrupt):
+                break
+            except BossKey:
+                sys.stdout.write("\n")
+                self.toggle_hidden()
+            except ProtocolError as exc:
+                out(paint(f"[!] Не отправлено: {exc}", 91))
             except OSError:
                 out(paint("[!] Не удалось отправить, соединение потеряно.", 91))
                 break
-        self.sock.close()
+        self.close()
 
 
 def connect_and_login(host, port, nick):
@@ -367,6 +402,20 @@ def connect_and_login(host, port, nick):
             sys.exit("[!] Чат заполнен.")
         print(paint(f"[!] {header.get('reason', 'Ник не принят.')}", 91))
         nick = None
+
+
+def install_signals():
+    def boss(signum, frame):
+        raise BossKey
+
+    def bye(signum, frame):
+        raise SystemExit(0)
+
+    if hasattr(signal, "SIGQUIT"):  # Ctrl+\\ (не на Windows)
+        signal.signal(signal.SIGQUIT, boss)
+    for name in ("SIGHUP", "SIGTERM"):  # закрыли окно терминала или kill
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), bye)
 
 
 def main():
@@ -394,7 +443,14 @@ def main():
         print(f"[*] Онлайн: {', '.join(others) if others else 'пока никого'}")
         print("[*] /help покажет все команды\n")
     threading.Thread(target=client.receive_loop, daemon=True).start()
-    client.input_loop()
+    install_signals()
+    try:
+        client.input_loop()
+    except SystemExit:
+        client.close()
+        raise
+    finally:
+        client.close()
     if not State.stealth:
         print(paint("Пока!", 90))
 
