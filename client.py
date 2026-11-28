@@ -3,10 +3,12 @@ import getpass
 import json
 import os
 import random
+import shutil
 import signal
 import socket
 import sys
 import threading
+import unicodedata
 import uuid
 from datetime import datetime
 
@@ -18,8 +20,10 @@ from protocol import (
     MAX_FILE_SIZE,
     MAX_NICK_LEN,
     MAX_TEXT_BYTES,
+    SALT_LEN,
     ProtocolError,
-    make_cipher,
+    auth_proof,
+    derive_keys,
     read_frame,
     send_frame,
 )
@@ -33,6 +37,10 @@ if os.name == "nt":
     os.system("")
 
 DOWNLOAD_DIR = "downloads"
+MAX_INCOMING = 3  # одновременных входящих файлов
+MIN_FREE_SPACE = 200 * 1024 * 1024  # не принимаем файл, если после него останется меньше
+KEEP_FORMAT = {"\u200c", "\u200d"}  # нужны для склейки эмодзи и в персидском
+WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 USE_COLOR = sys.stdout.isatty()
 FAKE_SCREEN = """\
 $ python -m pytest -q
@@ -125,15 +133,46 @@ def human_size(size):
         size /= 1024
 
 
-def safe_path(name):
-    name = os.path.basename(str(name).replace("\\", "/")) or "file"
+def clean(value):
+    """Убираем из чужого текста управляющие символы.
+
+    Иначе любой участник мог бы прислать ESC-последовательности: очистить экран,
+    нарисовать фальшивые строки от чужого имени, поменять заголовок окна.
+    """
+    result = []
+    for ch in str(value):
+        category = unicodedata.category(ch)
+        if ch == "\t":
+            result.append(" ")
+        elif category in ("Cc", "Cs", "Zl", "Zp") or (category == "Cf" and ch not in KEEP_FORMAT):
+            continue
+        else:
+            result.append(ch)
+    return "".join(result)
+
+
+def sanitize_filename(name):
+    name = clean(name).replace("\\", "/").split("/")[-1]
+    name = "".join("_" if ch in '<>:"|?*' else ch for ch in name).strip(" .")[:100]
+    if not name:
+        return "file"
+    if name.split(".")[0].upper() in WINDOWS_RESERVED:
+        name = "_" + name
+    return name
+
+
+def open_unique(name):
+    """Создаёт файл в downloads, ничего не перезаписывая (режим "x" не следует за симлинками)."""
+    name = sanitize_filename(name)
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
     base, ext = os.path.splitext(name)
-    path, n = os.path.join(DOWNLOAD_DIR, name), 1
-    while os.path.exists(path):
-        path = os.path.join(DOWNLOAD_DIR, f"{base} ({n}){ext}")
-        n += 1
-    return path
+    n = 0
+    while True:
+        path = os.path.join(DOWNLOAD_DIR, name if n == 0 else f"{base} ({n}){ext}")
+        try:
+            return path, open(path, "xb")
+        except FileExistsError:
+            n += 1
 
 
 class ChatClient:
@@ -175,21 +214,21 @@ class ChatClient:
             except (OSError, ProtocolError):
                 pass
         elif kind == "nick_ok":
-            self.nick = header.get("nick", self.nick)
+            self.nick = clean(header.get("nick", self.nick))
         elif kind in ("fstart", "fchunk", "fend"):
-            self.on_file(kind, header.get("from", "?"), str(header.get("id")), payload)
+            self.on_file(kind, clean(header.get("from", "?")), clean(header.get("id"))[:32], payload)
 
     def on_system(self, header, payload):
-        text = payload.decode("utf-8", "replace")
+        text = clean(payload.decode("utf-8", "replace"))
         colors = {"join": 92, "leave": 91, "error": 91, "rename": 93}
         out(f"{stamp()} {paint(sym('•', '-') + ' ' + text, colors.get(header.get('kind'), 90))}")
         if header.get("kind") == "leave":
-            self.drop_incoming(header.get("nick"))
+            self.drop_incoming(clean(header.get("nick")))
 
     def on_message(self, header, payload):
-        sender = header.get("from", "?")
+        sender = clean(header.get("from", "?"))
         try:
-            text = self.cipher.decrypt(payload).decode("utf-8")
+            text = clean(self.cipher.decrypt(payload).decode("utf-8"))
         except (InvalidToken, UnicodeDecodeError):
             out(paint(f"[!] Не удалось расшифровать сообщение от {sender}. Пароль точно тот же?", 91))
             return
@@ -208,33 +247,47 @@ class ChatClient:
             out(f"{when} {who}: {text}")
 
     def on_file(self, kind, sender, tid, payload):
+        key = (sender, tid)
         try:
             if kind == "fstart":
+                if key in self.incoming:
+                    return
+                if len(self.incoming) >= MAX_INCOMING:
+                    out(paint(f"[!] Файл от {sender} отклонён: уже идёт {MAX_INCOMING} передачи.", 91))
+                    return
                 meta = json.loads(self.cipher.decrypt(payload))
-                path = safe_path(meta["name"])
                 size = int(meta["size"])
-                self.incoming[tid] = {"from": sender, "path": path, "got": 0, "fh": open(path, "wb")}
+                if not 0 <= size <= MAX_FILE_SIZE:
+                    raise ValueError("недопустимый размер файла")
+                os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+                if shutil.disk_usage(DOWNLOAD_DIR).free < size + MIN_FREE_SPACE:
+                    raise ValueError("не хватает места на диске")
+                path, fh = open_unique(meta["name"])
+                self.incoming[key] = {"from": sender, "path": path, "size": size, "got": 0, "fh": fh}
                 who = paint(sender, nick_color(sender))
-                out(f"{stamp()} {paint(sym('⇩', '<'), 96)} {who} шлёт {meta['name']} ({human_size(size)})")
-            elif kind == "fchunk" and tid in self.incoming:
-                state = self.incoming[tid]
+                out(f"{stamp()} {paint(sym('⇩', '<'), 96)} {who} шлёт {os.path.basename(path)} ({human_size(size)})")
+            elif kind == "fchunk" and key in self.incoming:
+                state = self.incoming[key]
                 data = self.cipher.decrypt(payload)
                 state["got"] += len(data)
-                if state["got"] > MAX_FILE_SIZE:
-                    raise ValueError("файл слишком большой")
+                if state["got"] > state["size"]:
+                    raise ValueError("пришло больше, чем заявлено")
                 state["fh"].write(data)
-            elif kind == "fend" and tid in self.incoming:
-                state = self.incoming.pop(tid)
+            elif kind == "fend" and key in self.incoming:
+                state = self.incoming[key]
+                if state["got"] != state["size"]:
+                    raise ValueError("файл пришёл не целиком")
+                self.incoming.pop(key)
                 state["fh"].close()
                 out(f"{stamp()} {paint(sym('✔', 'ok'), 92)} Сохранено: {paint(state['path'], 96)}", bell=True)
         except Exception as exc:
             self.drop_incoming(sender, tid)
-            out(paint(f"[!] Ошибка приёма файла от {sender}: {exc}", 91))
+            out(paint(f"[!] Ошибка приёма файла от {sender}: {clean(exc)}", 91))
 
     def drop_incoming(self, sender=None, tid=None):
         for key in list(self.incoming):
             state = self.incoming[key]
-            if key == tid or (tid is None and state["from"] == sender):
+            if key == (sender, tid) or (tid is None and state["from"] == sender):
                 state["fh"].close()
                 try:
                     os.remove(state["path"])
@@ -382,26 +435,45 @@ class ChatClient:
         self.close()
 
 
-def connect_and_login(host, port, nick):
+def connect_and_login(host, port, nick, password):
     try:
         sock = socket.create_connection((host, port), timeout=10)
-    except OSError as exc:
-        sys.exit(f"[!] Не удалось подключиться к {host}:{port}: {exc}")
-    sock.settimeout(None)
-    while True:
-        if not nick:
-            nick = input("Ваш ник: ").strip()
-        send_frame(sock, {"t": "hello", "nick": nick})
+        sock.settimeout(20)
         frame = read_frame(sock)
-        if frame is None:
-            sys.exit("[!] Сервер закрыл соединение.")
-        header = frame[0]
-        if header.get("t") == "hello_ok":
-            return sock, nick, header.get("users", [])
-        if header.get("t") == "full":
-            sys.exit("[!] Чат заполнен.")
-        print(paint(f"[!] {header.get('reason', 'Ник не принят.')}", 91))
-        nick = None
+        header = frame[0] if frame else {}
+        if header.get("t") != "challenge":
+            sys.exit("[!] Это не сервер Console_chat (или у него старая версия).")
+        salt, nonce = bytes.fromhex(header["salt"]), bytes.fromhex(header["nonce"])
+        if len(salt) != SALT_LEN:
+            sys.exit("[!] Сервер прислал некорректные данные для входа.")
+    except (OSError, ProtocolError, KeyError, ValueError, TypeError) as exc:
+        sys.exit(f"[!] Не удалось подключиться к {host}:{port}: {clean(exc)}")
+    cipher, auth_key = derive_keys(password, salt)
+    try:
+        while True:
+            if not nick:
+                nick = input("Ваш ник: ").strip()
+            send_frame(sock, {"t": "hello", "nick": nick, "proof": auth_proof(auth_key, nonce, nick)})
+            while True:  # пропускаем всё лишнее, ждём ответ на вход
+                frame = read_frame(sock)
+                if frame is None:
+                    sys.exit("[!] Сервер закрыл соединение.")
+                header = frame[0]
+                if header.get("t") in ("hello_ok", "hello_err", "full", "auth_fail"):
+                    break
+            kind = header.get("t")
+            if kind == "hello_ok":
+                sock.settimeout(None)
+                users = [clean(u) for u in header.get("users", []) if isinstance(u, str)]
+                return sock, nick, users, cipher
+            if kind == "auth_fail":
+                sys.exit("[!] Неверный пароль чата.")
+            if kind == "full":
+                sys.exit("[!] Чат заполнен.")
+            print(paint(f"[!] {clean(header.get('reason', 'Ник не принят.'))}", 91))
+            nick = None
+    except (OSError, ProtocolError) as exc:
+        sys.exit(f"[!] Соединение прервано: {clean(exc)}")
 
 
 def install_signals():
@@ -433,8 +505,9 @@ def main():
     password = os.environ.get("CHAT_PASSWORD") or getpass.getpass("Пароль чата: ")
     if args.nick and len(args.nick) > MAX_NICK_LEN:
         sys.exit(f"[!] Ник слишком длинный, максимум {MAX_NICK_LEN}.")
-    sock, nick, users = connect_and_login(host, args.port, args.nick)
-    client = ChatClient(sock, make_cipher(password), nick)
+    nick = args.nick or input("Ваш ник: ").strip()
+    sock, nick, users, cipher = connect_and_login(host, args.port, nick, password)
+    client = ChatClient(sock, cipher, nick)
     others = [u for u in users if u != nick]
     if State.stealth:
         print("connected")

@@ -27,11 +27,14 @@ You need Python 3.8+ and one package:
 pip install -r requirements.txt
 ```
 
-Server:
+Server. It needs the chat password (at least 10 characters), otherwise it won't start. Put it in a file only you can read:
 
 ```bash
-python server.py
+echo 'your long chat password' > ~/.chat_password && chmod 600 ~/.chat_password
+python server.py --password-file ~/.chat_password
 ```
+
+(`CHAT_PASSWORD=... python server.py` or typing it at the prompt work too.)
 
 Client:
 
@@ -39,7 +42,7 @@ Client:
 python client.py 192.168.1.10 -n Alice
 ```
 
-It asks for the chat password. Everyone must use the same one, otherwise you'll just see "could not decrypt". To skip the prompt: `CHAT_PASSWORD=secret python client.py ...`
+It asks for the chat password. The server checks it when you connect and rejects wrong ones. To skip the prompt: `CHAT_PASSWORD=secret python client.py ...`
 
 Default port is 5000, change it with `-p`. Works on a local network or over Tailscale.
 
@@ -89,6 +92,16 @@ It's a screen disguise, not hiding from the network. Traffic is still visible as
 * `protocol.py` has the frame format and the key derivation (PBKDF2 + Fernet).
 
 History lives in the server's memory and is encrypted too. Restart the server and it's gone.
+
+## Security
+
+* Login is challenge-response: the client proves it knows the password with an HMAC over a one-time nonce. The password itself is never sent. The server keeps only a login key, not the key that decrypts messages, so a compromised server can't read the chat.
+* Nobody gets in (or gets the history) without the password. 5 wrong passwords from one IP block that IP for 5 minutes.
+* Limits: 10 connections per IP, 15 s to log in, small frames before login, rate limit on messages (about 2/s) and on bandwidth (8 MB/s), max 3 transfers at a time per client, frames and files are size-checked on the server.
+* Clients strip terminal control characters from everything other people send (messages, nicks, file names), so nobody can clear your screen or fake lines with escape codes.
+* Received files go to `downloads/` with a sanitized name, never overwrite anything, and are dropped if they are bigger than announced or incomplete.
+* The traffic is **not** TLS. Message text and files stay encrypted, but nicks, timing and who talks to whom are visible on the network, and an active man-in-the-middle can replay or drop frames. For anything serious run it over Tailscale/WireGuard, or restrict the port in the firewall to known IPs.
+* Use a long password (a few random words). Anyone who records a login handshake can try to guess a weak password offline.
 
 * The server pings every client every 10 s and drops anyone silent for 35 s (closed laptop, dead network, `Ctrl+Z`). A nick held by a dead connection is freed when someone tries to take it.
 * A text message is limited to 1 MiB. Anything bigger: use `/file`, which streams in chunks up to 500 MB.
