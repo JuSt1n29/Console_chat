@@ -12,7 +12,7 @@ Messages and files are encrypted with a shared password, so the server only sees
 * private messages: `/w Bob hey`
 * IRC-style actions: `/me is typing furiously`
 * dice: `/roll` or `/roll 20`
-* file transfer up to 500 MB: `/file ~/cat.png`
+* file transfer up to 500 MB, and every recipient decides whether to take it: `/file ~/cat.png`
 * change your nick on the fly: `/nick`
 * `@nick` in a message highlights it and beeps for that person
 * new users see the last 30 messages when they join
@@ -50,19 +50,22 @@ Default port is 5000, change it with `-p`. Works on a local network or over Tail
 
 | Command | What it does |
 |---|---|
-| `/file <path>` | send a file to everyone |
+| `/file <path>` | offer a file; only people who `/accept` it get it |
+| `/accept [N]`, `/deny [N]` | take or refuse an offered file (`/y`, `/n`) |
+| `/flag <text>` | send a flag: not kept in the server history, no sound |
 | `/w <nick> <text>` | private message |
 | `/me <text>` | action |
 | `/roll [N]` | roll a die, d6 by default |
 | `/nick <nick>` | change nick |
 | `/users` | who's online |
 | `/clear` | clear the screen |
-| `/b` | boss mode |
+| `/b` | hide the chat and open a real shell (type `exit` to come back) |
+| `Ctrl+C` | hide the chat behind a fake "solving a CTF" screen (5 variants) |
 | `/stealth` | toggle stealth mode |
 | `/exit` | leave |
 
 Want to send a message that starts with `/`? Use two: `//hello`.
-Received files go to `downloads/`. Existing files are never overwritten.
+Nothing is written to disk until you `/accept`. Received files go to `downloads/`, existing files are never overwritten.
 
 ## Stealth mode
 
@@ -77,9 +80,18 @@ python client.py 192.168.1.10 -n Alice --stealth
 * the terminal title is set to `bash`
 * the startup output is a single word: `connected`
 
-**Boss mode.** Press `Ctrl+\` (or type `/b`) and the screen is wiped, scrollback included, and replaced with a fake test run. Anything you type there gets `command not found`. Messages that arrive meanwhile are held back silently. Press `Ctrl+\` or type `/b` again to get everything back. `Ctrl+\` doesn't exist on Windows, use `/b` there.
+**Ctrl+C: "I'm busy".** The screen is wiped (scrollback included) and a fake CTF session starts typing itself: nmap and gobuster, a pwntools exploit, hashcat, sqlmap or radare2. It picks a random one of the five, never the same twice in a row. Whatever you type there goes nowhere (you get `command not found`), and messages that arrive meanwhile are held back silently, with no sound. Press `Ctrl+C` again (or type `/b`) and the chat comes back with everything you missed.
 
-`Ctrl+C`, `Ctrl+D` and `/exit` quit the chat.
+**`/b`: a real shell.** The chat is hidden and you get your actual shell (`$SHELL`) to work in. `exit` brings the chat back. Inside that shell there is a `flag` command that sends text to the chat without leaving the shell:
+
+```bash
+flag 'flag{some_flag}'
+echo 'flag{from_a_pipe}' | flag
+```
+
+Flags are shown to the others as `[flag]`, are not stored in the server history and don't beep. (The `flag` command is Linux/macOS only; on Windows `/b` opens `cmd` without it.)
+
+**Quitting.** `Ctrl+D` or `/exit`. `Ctrl+C` no longer quits, it hides the chat. `Ctrl+\` does the same as `Ctrl+C`.
 
 You can also switch stealth on and off during a chat with `/stealth`.
 
@@ -99,7 +111,7 @@ History lives in the server's memory and is encrypted too. Restart the server an
 * Nobody gets in (or gets the history) without the password. 5 wrong passwords from one IP block that IP for 5 minutes.
 * Limits: 10 connections per IP, 15 s to log in, small frames before login, rate limit on messages (about 2/s) and on bandwidth (8 MB/s), max 3 transfers at a time per client, frames and files are size-checked on the server.
 * Clients strip terminal control characters from everything other people send (messages, nicks, file names), so nobody can clear your screen or fake lines with escape codes.
-* Received files go to `downloads/` with a sanitized name, never overwrite anything, and are dropped if they are bigger than announced or incomplete.
+* Files are only sent to people who accepted them, one by one, and nothing touches the disk before `/accept`. They go to `downloads/` with a sanitized name, never overwrite anything, and are dropped if they are bigger than announced or incomplete. Unanswered offers expire after 60 s.
 * The traffic is **not** TLS. Message text and files stay encrypted, but nicks, timing and who talks to whom are visible on the network, and an active man-in-the-middle can replay or drop frames. For anything serious run it over Tailscale/WireGuard, or restrict the port in the firewall to known IPs.
 * Use a long password (a few random words). Anyone who records a login handshake can try to guess a weak password offline.
 

@@ -42,12 +42,14 @@ AUTH_FAIL_LIMIT = 5  # столько неверных паролей с одн�
 AUTH_BAN_SECONDS = 300  # ...и IP блокируется на это время
 SEND_TIMEOUT = 15  # если клиент не принимает данные столько секунд, отключаем
 MAX_TRANSFERS = 3  # одновременных передач файлов от одного клиента
+FILE_OFFER_TIMEOUT = 60  # столько секунд получатели решают, принимать ли файл
 MIN_PASSWORD_LEN = 10
 BANDWIDTH = 8 * 1024 * 1024  # байт/с от одного клиента, дальше сервер притормаживает
 BANDWIDTH_BURST = 4 * 1024 * 1024
 CHAT_RATE = 2.0  # сообщений в секунду в среднем (пачками до CHAT_BURST)
 CHAT_BURST = 10
 FILE_TYPES = {"fstart", "fchunk", "fend"}
+REPLY_TYPES = {"faccept", "fdeny"}
 PING_FRAME = pack_frame({"t": "ping"})
 
 
@@ -305,7 +307,7 @@ class ChatServer:
     # ---- обработка кадров ----
 
     def on_message(self, client, header, payload):
-        kind = header.get("k") if header.get("k") in ("msg", "me") else "msg"
+        kind = header.get("k") if header.get("k") in ("msg", "me", "flag") else "msg"
         out = {"t": "msg", "k": kind, "from": client.nick, "ts": int(time.time())}
         target_nick = header.get("to")
         if target_nick:
@@ -318,8 +320,9 @@ class ChatServer:
                 return
             target.send(pack_frame({**out, "pm": 1}, payload))
             return
-        with self.lock:
-            self.history.append(pack_frame({**out, "h": 1}, payload))
+        if kind != "flag":  # флаги нигде не оседают: ни в истории, ни в логе
+            with self.lock:
+                self.history.append(pack_frame({**out, "h": 1}, payload))
         self.broadcast(pack_frame(out, payload), skip=client)
 
     def on_nick(self, client, new):
@@ -337,6 +340,12 @@ class ChatServer:
                     if new_key != old_key:
                         del self.clients[old_key]
                         self.clients[new_key] = client
+                        for other in self.clients.values():
+                            for tr in other.transfers.values():
+                                for group in (tr["pending"], tr["accepted"]):
+                                    if old_key in group:
+                                        group.discard(old_key)
+                                        group.add(new_key)
                     client.nick = new
         if error:
             client.info(error, "error")
@@ -346,29 +355,110 @@ class ChatServer:
             log(f"[~] {old} теперь {new}")
             self.system(f"{old} теперь известен как {new}.", "rename")
 
+    def send_to(self, keys, data):
+        with self.lock:
+            targets = [self.clients[k] for k in keys if k in self.clients]
+        for c in targets:
+            if not c.send(data):
+                c.close()
+
+    def finish_offer(self, sender, tid):
+        """Все ответили (или время вышло): сообщаем отправителю, сколько человек согласилось."""
+        with self.lock:
+            tr = sender.transfers.get(tid)
+            if tr is None or tr["go"]:
+                return
+            tr["go"] = True
+            accepted = len(tr["accepted"])
+            if accepted == 0:
+                del sender.transfers[tid]
+        sender.send(pack_frame({"t": "fgo", "id": tid, "n": accepted}))
+
+    def forget_receiver(self, key):
+        """Получатель ушёл: больше не ждём его ответа."""
+        todo = []
+        with self.lock:
+            for c in self.clients.values():
+                for tid, tr in c.transfers.items():
+                    tr["pending"].discard(key)
+                    tr["accepted"].discard(key)
+                    if not tr["go"] and not tr["pending"]:
+                        todo.append((c, tid))
+        for c, tid in todo:
+            self.finish_offer(c, tid)
+
+    def expired_offers(self, client, now):
+        with self.lock:
+            return [t for t, tr in client.transfers.items() if not tr["go"] and now - tr["t0"] > FILE_OFFER_TIMEOUT]
+
     def relay_file(self, client, kind, header, payload):
+        """Файл уходит только тем, кто его принял. Сначала предложение (fstart), потом ответы получателей."""
         tid = header.get("id")
         if not isinstance(tid, str) or not 0 < len(tid) <= 32:
             return
         if kind == "fstart":
             if len(payload) > MAX_FSTART_PAYLOAD:
                 raise ProtocolError("слишком большой заголовок файла")
-            if tid in client.transfers or len(client.transfers) >= MAX_TRANSFERS:
+            with self.lock:
+                busy = tid in client.transfers or len(client.transfers) >= MAX_TRANSFERS
+                others = set()
+                if not busy:
+                    others = {k for k, c in self.clients.items() if c is not client}
+                    client.transfers[tid] = {
+                        "bytes": 0,
+                        "pending": set(others),
+                        "accepted": set(),
+                        "go": False,
+                        "t0": time.monotonic(),
+                    }
+            if busy:
                 client.info("Слишком много одновременных передач.", "error")
                 return
-            client.transfers[tid] = 0
-        elif kind == "fchunk":
-            if tid not in client.transfers:
-                return
-            if len(payload) > MAX_CHUNK_PAYLOAD:
-                raise ProtocolError("слишком большой кусок файла")
-            client.transfers[tid] += len(payload)
-            if client.transfers[tid] > MAX_RELAY_BYTES:
-                raise ProtocolError("файл слишком большой")
-        elif client.transfers.pop(tid, None) is None:  # fend
+            self.broadcast(pack_frame({"t": "fstart", "from": client.nick, "id": tid}, payload), skip=client)
+            if not others:
+                self.finish_offer(client, tid)
             return
-        out = {"t": kind, "from": client.nick, "id": tid}
-        self.broadcast(pack_frame(out, payload), skip=client)
+        with self.lock:
+            tr = client.transfers.get(tid)
+            if tr is None:
+                return
+            if kind == "fchunk":
+                if not tr["go"]:
+                    return  # данные до разрешения получателей не принимаем
+                if len(payload) > MAX_CHUNK_PAYLOAD:
+                    raise ProtocolError("слишком большой кусок файла")
+                tr["bytes"] += len(payload)
+                if tr["bytes"] > MAX_RELAY_BYTES:
+                    raise ProtocolError("файл слишком большой")
+                receivers = set(tr["accepted"])
+            else:  # fend
+                del client.transfers[tid]
+                receivers = set(tr["accepted"]) if tr["go"] else set()
+        if receivers:
+            self.send_to(receivers, pack_frame({"t": kind, "from": client.nick, "id": tid}, payload))
+
+    def on_file_reply(self, client, kind, header):
+        """Получатель принял или отклонил предложенный файл."""
+        tid, to = header.get("id"), header.get("to")
+        if not isinstance(tid, str) or not isinstance(to, str) or len(tid) > 32:
+            return
+        key = canon(client.nick)
+        with self.lock:
+            sender = self.clients.get(canon(to))
+            tr = sender.transfers.get(tid) if sender else None
+            valid = tr is not None and not tr["go"] and key in tr["pending"]
+            done = False
+            if valid:
+                tr["pending"].discard(key)
+                if kind == "faccept":
+                    tr["accepted"].add(key)
+                done = not tr["pending"]
+        if not valid:  # поздно или передача отменена, пусть получатель не ждёт зря
+            client.send(pack_frame({"t": "fgone", "id": tid, "from": to}))
+            return
+        sender.send(pack_frame({"t": "fack", "id": tid, "from": client.nick, "ok": kind == "faccept"}))
+        if done:
+            self.finish_offer(sender, tid)
 
     def handle(self, client):
         try:
@@ -389,7 +479,7 @@ class ChatServer:
                     time.sleep(min(wait, 5))  # притормаживаем, TCP передаст это отправителю
                 if kind == "bye":
                     break
-                if kind in ("msg", "nick", "users", "fstart") and not client.chat.allow():
+                if kind in ("msg", "nick", "users", "fstart", "faccept", "fdeny") and not client.chat.allow():
                     self.throttle(client)
                     continue
                 if kind == "msg":
@@ -398,6 +488,8 @@ class ChatServer:
                     self.on_message(client, header, payload)
                 elif kind in FILE_TYPES:
                     self.relay_file(client, kind, header, payload)
+                elif kind in REPLY_TYPES:
+                    self.on_file_reply(client, kind, header)
                 elif kind == "nick":
                     self.on_nick(client, header.get("nick"))
                 elif kind == "users":
@@ -429,6 +521,7 @@ class ChatServer:
                 nick = None
         client.close()
         if nick and not client.evicted:
+            self.forget_receiver(canon(nick))
             log(f"[-] {nick} отключился")
             self.system(f"{nick} покинул чат.", "leave", nick=nick)
 
@@ -444,6 +537,8 @@ class ChatServer:
                 if now - c.connected > HANDSHAKE_TIMEOUT:
                     c.close()
             for c in clients:
+                for tid in self.expired_offers(c, now):
+                    self.finish_offer(c, tid)
                 if now - c.last_seen > IDLE_TIMEOUT:
                     log(f"[!] {c.nick}: тишина больше {IDLE_TIMEOUT} с, отключаю")
                     c.close()
