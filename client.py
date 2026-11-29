@@ -39,7 +39,15 @@ except ImportError:
 if os.name == "nt":
     os.system("")
 
-DOWNLOAD_DIR = "downloads"
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+DOWNLOAD_DIR = os.path.join(APP_DIR, "downloads")  # всегда рядом с клиентом, а не там, откуда запустили
+# Что удаляет /nuke yes. Только эти имена, а не вся папка целиком: если клиент лежит
+# в домашней папке, остальное твоё останется нетронутым.
+NUKE_ITEMS = (
+    "client.py", "protocol.py", "server.py", "setup-service.sh", "README.md", "LICENSE",
+    "requirements.txt", ".gitignore", "images", "downloads", "__pycache__", ".git", ".venv",
+)
+MAX_BACKLOG = 100  # сколько сообщений истории держим в памяти до /history
 MAX_INCOMING = 3  # одновременных входящих файлов
 MAX_OFFERS = 10  # предложений файлов, ожидающих ответа
 OFFER_TTL = 60  # через столько секунд неотвеченное предложение устаревает
@@ -99,6 +107,9 @@ HELP = """\
 /nick <ник> - сменить ник
 /users - кто онлайн
 /clear - очистить экран
+/history - показать прошлые сообщения (сами при входе не показываются)
+/panic (/p) - экстренно стереть чат у себя: экран, прокрутку и историю в памяти; другие ничего не видят
+/nuke yes - удалить клиент с этого компьютера (папку с файлами чата, downloads, .git) и выйти
 /b - спрятать чат и открыть настоящий шелл; в нём работает команда flag <текст>, выход из шелла: exit
 Ctrl+C - спрятать чат за экраном "решаю CTF" (5 вариантов), Ctrl+C ещё раз - вернуть
 /stealth - вкл/выкл скрытный режим: без цветов, значков и писка
@@ -452,6 +463,8 @@ class ChatClient:
         self.cipher = cipher
         self.nick = nick
         self.incoming = {}  # (отправитель, id) -> принимаемый файл
+        self.backlog = []  # история сервера при входе: молчим, пока человек не введёт /history
+        self.replaying = False
         self.offers = {}  # N -> предложение файла, на которое ещё не ответили
         self.offer_seq = 0
         self.waiting = {}  # id -> ожидание ответов получателей (когда отправляем мы)
@@ -519,6 +532,10 @@ class ChatClient:
             self.offers = {n: o for n, o in self.offers.items() if o["from"] != gone}
 
     def on_message(self, header, payload):
+        if header.get("h") and not self.replaying:  # прошлые сообщения не показываем сами
+            if len(self.backlog) < MAX_BACKLOG:
+                self.backlog.append((header, payload))
+            return
         sender = clean(header.get("from", "?"))
         try:
             text = clean(self.cipher.decrypt(payload).decode("utf-8"))
@@ -540,6 +557,68 @@ class ChatClient:
             out(f"{when} {who}: {paint(text, '1;93')}", bell=True)
         else:
             out(f"{when} {who}: {text}")
+
+    def show_history(self):
+        """/history: показать прошлые сообщения, которые сервер прислал при входе."""
+        if not self.backlog:
+            out(paint("История пуста.", 90))
+            return
+        self.replaying = True
+        try:
+            out(paint("── прошлые сообщения ──", 90))
+            for header, payload in list(self.backlog):
+                self.on_message(header, payload)
+            out(paint("───────────────────────", 90))
+        finally:
+            self.replaying = False
+
+    def panic(self):
+        """/panic: экстренно стереть чат у себя (у остальных ничего не меняется)."""
+        with print_lock:
+            State.missed.clear()
+            sys.stdout.write("\033[3J\033[2J\033[H")  # экран и прокрутка терминала
+            sys.stdout.flush()
+        self.backlog.clear()
+        self.offers.clear()
+        if readline is not None:
+            try:
+                readline.clear_history()  # то, что ты набирал, тоже
+            except Exception:
+                pass
+
+    def nuke(self, arg):
+        """/nuke yes: выйти из чата и удалить клиент с этого компьютера."""
+        if arg.strip().lower() != "yes":
+            out(paint("[!] /nuke удалит клиент, downloads/, .git и .venv из папки чата и закроет его. "
+                      "Если уверен: /nuke yes", 91))
+            return
+        self.close()
+        sys.stdout.write("\033[3J\033[2J\033[H")
+        sys.stdout.flush()
+        for state in list(self.incoming.values()):
+            try:
+                state["fh"].close()
+            except OSError:
+                pass
+        for name in NUKE_ITEMS:
+            path = os.path.join(APP_DIR, name)
+            try:
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                elif os.path.lexists(path):
+                    os.remove(path)
+            except OSError:
+                pass
+        try:
+            os.rmdir(APP_DIR)  # удалится, только если пуста
+        except OSError:
+            pass
+        if readline is not None:
+            try:
+                readline.clear_history()
+            except Exception:
+                pass
+        os._exit(0)
 
     def on_offer(self, sender, tid, payload):
         """Кто-то хочет прислать файл. Ничего не пишем на диск, пока человек не согласится."""
@@ -726,6 +805,12 @@ class ChatClient:
             self.run_shell()
         elif cmd == "/stealth":
             set_stealth(not State.stealth)
+        elif cmd == "/history":
+            self.show_history()
+        elif cmd in ("/panic", "/p"):
+            self.panic()
+        elif cmd == "/nuke":
+            self.nuke(arg)
         elif cmd in ("/accept", "/y"):
             self.accept(arg)
         elif cmd in ("/deny", "/n"):
@@ -827,6 +912,10 @@ class ChatClient:
                 if State.hidden:
                     if cmd.lower() in ("/b", "/boss"):
                         self.toggle_hidden()
+                    elif cmd.lower() in ("/panic", "/p"):
+                        self.panic()
+                    elif cmd.lower() == "/nuke":
+                        self.nuke(arg)
                     else:
                         reply = State.unknown(cmd)
                         if reply:
@@ -935,7 +1024,7 @@ def main():
     else:
         print(paint(f"[*] Вы вошли как {nick}", 92))
         print(f"[*] Онлайн: {', '.join(others) if others else 'пока никого'}")
-        print("[*] /help покажет все команды. Ctrl+C прячет чат, Ctrl+D выходит\n")
+        print("[*] /help покажет все команды, /history - прошлые сообщения. Ctrl+C прячет чат, Ctrl+D выходит\n")
     threading.Thread(target=client.receive_loop, daemon=True).start()
     install_signals()
     try:
