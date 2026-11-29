@@ -146,7 +146,8 @@ class Client:
 
 
 class ChatServer:
-    def __init__(self, host, port, password):
+    def __init__(self, host, port, password, open_login=False):
+        self.open_login = open_login  # вход без проверки пароля, шифрование остаётся на клиентах
         self.salt = secrets.token_bytes(SALT_LEN)
         # Пароль дальше не храним: остаётся только ключ для проверки входа.
         _, self.auth_key = derive_keys(password, self.salt)
@@ -281,7 +282,7 @@ class ChatServer:
                 return False
             # Пароль проверяем раньше всего остального: чужак не узнает ничего про ники.
             expected = auth_proof(self.auth_key, nonce, nick)
-            if not hmac.compare_digest(expected.encode(), proof.encode("utf-8", "replace")):
+            if not self.open_login and not hmac.compare_digest(expected.encode(), proof.encode("utf-8", "replace")):
                 self.auth_failed(client.address[0])
                 time.sleep(1)
                 client.send(pack_frame({"t": "auth_fail"}))
@@ -592,18 +593,31 @@ def main():
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("-p", "--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--password-file", help="файл с паролем чата (лучше с правами 600)")
+    parser.add_argument(
+        "--no-password",
+        action="store_true",
+        help="не проверять пароль при входе (как в старых версиях): шифрование остаётся на клиентах",
+    )
+    parser.add_argument(
+        "--allow-weak-password",
+        action="store_true",
+        help=argparse.SUPPRESS,  # оставлен для совместимости, короткие пароли теперь разрешены всегда
+    )
     args = parser.parse_args()
+    if args.no_password:
+        password = ""
+        log("[!] Вход без проверки пароля. Сообщения шифруют клиенты своим паролем, сервер его не знает.")
+    else:
+        try:
+            password = load_password(args)
+        except OSError as exc:
+            sys.exit(f"Не удалось прочитать файл с паролем: {exc}")
+    if not password and not args.no_password:
+        sys.exit("Пароль чата не задан: --password-file ФАЙЛ, переменная CHAT_PASSWORD или ввод в терминале.")
+    if password and len(password) < MIN_PASSWORD_LEN:
+        log(f"[!] Пароль из {len(password)} символов: работает, но подбирается быстро.")
     try:
-        password = load_password(args)
-    except OSError as exc:
-        sys.exit(f"Не удалось прочитать файл с паролем: {exc}")
-    if len(password) < MIN_PASSWORD_LEN:
-        sys.exit(
-            f"Нужен пароль чата минимум из {MIN_PASSWORD_LEN} символов: --password-file ФАЙЛ, "
-            "переменная CHAT_PASSWORD или ввод в терминале."
-        )
-    try:
-        ChatServer(args.host, args.port, password).serve()
+        ChatServer(args.host, args.port, password, open_login=args.no_password).serve()
     except KeyboardInterrupt:
         log("Сервер остановлен.")
     except OSError as exc:
