@@ -41,21 +41,19 @@ if os.name == "nt":
     os.system("")
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
-DOWNLOAD_DIR = os.path.join(APP_DIR, "downloads")  # всегда рядом с клиентом, а не там, откуда запустили
-# Что удаляет /nuke yes. Только эти имена, а не вся папка целиком: если клиент лежит
-# в домашней папке, остальное твоё останется нетронутым.
+DOWNLOAD_DIR = os.path.join(APP_DIR, "downloads")
 NUKE_ITEMS = (
     "client.py", "protocol.py", "transport.py", "server.py", "setup-service.sh", "README.md", "LICENSE",
     "requirements.txt", ".gitignore", "images", "downloads", "__pycache__", ".git", ".venv",
 )
-MAX_BACKLOG = 100  # сколько сообщений истории держим в памяти до /history
-MAX_INCOMING = 3  # одновременных входящих файлов
-MAX_OFFERS = 10  # предложений файлов, ожидающих ответа
-OFFER_TTL = 60  # через столько секунд неотвеченное предложение устаревает
-OFFER_WAIT = 75  # столько отправитель ждёт ответов получателей
-MAX_MISSED = 500  # сколько сообщений копим, пока чат спрятан
-MIN_FREE_SPACE = 200 * 1024 * 1024  # не принимаем файл, если после него останется меньше
-KEEP_FORMAT = {"\u200c", "\u200d"}  # нужны для склейки эмодзи и в персидском
+MAX_BACKLOG = 100
+MAX_INCOMING = 3
+MAX_OFFERS = 10
+OFFER_TTL = 60
+OFFER_WAIT = 75
+MAX_MISSED = 500
+MIN_FREE_SPACE = 200 * 1024 * 1024
+KEEP_FORMAT = {"\u200c", "\u200d"}
 WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 USE_COLOR = sys.stdout.isatty()
 NICK_COLORS = [31, 32, 33, 34, 35, 36, 91, 92, 93, 94, 95, 96]
@@ -63,7 +61,7 @@ print_lock = threading.Lock()
 
 
 class BossKey(Exception):
-    """Ctrl+\\ нажат: спрятать чат."""
+    pass
 
 
 class State:
@@ -280,14 +278,12 @@ _last_screen = [None]
 
 
 def pick_screen():
-    """Случайный из 5 экранов, но не тот же, что в прошлый раз."""
     choices = [s for s in SCREENS if s is not _last_screen[0]]
     _last_screen[0] = random.choice(choices)
     return _last_screen[0]()
 
 
 def play_screen(lines):
-    """Печатает экран как живой вывод: команды набираются, вывод идёт с паузами."""
     index = 0
     try:
         for index, line in enumerate(lines):
@@ -302,7 +298,7 @@ def play_screen(lines):
                 sys.stdout.write(line + "\n")
                 time.sleep(random.choice((0.01, 0.02, 0.04, 0.04, 0.12, 0.3)))
             sys.stdout.flush()
-    except KeyboardInterrupt:  # Ctrl+C во время показа: дорисовываем остальное сразу
+    except KeyboardInterrupt:
         sys.stdout.write("\n".join(lines[index + 1:]) + "\n")
         sys.stdout.flush()
 
@@ -343,11 +339,6 @@ def human_size(size):
 
 
 def clean(value):
-    """Убираем из чужого текста управляющие символы.
-
-    Иначе любой участник мог бы прислать ESC-последовательности: очистить экран,
-    нарисовать фальшивые строки от чужого имени, поменять заголовок окна.
-    """
     result = []
     for ch in str(value):
         category = unicodedata.category(ch)
@@ -371,7 +362,6 @@ def sanitize_filename(name):
 
 
 def open_unique(name):
-    """Создаёт файл в downloads, ничего не перезаписывая (режим "x" не следует за симлинками)."""
     name = sanitize_filename(name)
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
     base, ext = os.path.splitext(name)
@@ -385,11 +375,6 @@ def open_unique(name):
 
 
 class FlagBridge:
-    """Команда `flag <текст>` для шелла из /b: отправляет флаг в чат, не вылезая из шелла.
-
-    Работает через unix-сокет в приватной временной папке (права 700), так что
-    писать в чат через него может только твой же шелл.
-    """
 
     SHIM = """#!{python}
 import os, socket, sys
@@ -442,7 +427,7 @@ print(s.recv(300).decode() or "sent")
                         data += chunk
                     text = data.decode("utf-8", "replace").strip()
                     self.client.send_text(text, "flag")
-                    out(f"{stamp()} {paint('[flag →]', 93)} {paint(clean(text), 93)}")
+                    out(f"{stamp()} {paint('[flag ->]', 93)} {paint(clean(text), 93)}")
                     conn.sendall(b"sent")
                 except (OSError, ProtocolError) as exc:
                     try:
@@ -463,12 +448,12 @@ class ChatClient:
         self.sock = sock
         self.cipher = cipher
         self.nick = nick
-        self.incoming = {}  # (отправитель, id) -> принимаемый файл
-        self.backlog = []  # история сервера при входе: молчим, пока человек не введёт /history
+        self.incoming = {}
+        self.backlog = []
         self.replaying = False
-        self.offers = {}  # N -> предложение файла, на которое ещё не ответили
+        self.offers = {}
         self.offer_seq = 0
-        self.waiting = {}  # id -> ожидание ответов получателей (когда отправляем мы)
+        self.waiting = {}
         self.send_lock = threading.Lock()
         self.closing = False
 
@@ -533,7 +518,7 @@ class ChatClient:
             self.offers = {n: o for n, o in self.offers.items() if o["from"] != gone}
 
     def on_message(self, header, payload):
-        if header.get("h") and not self.replaying:  # прошлые сообщения не показываем сами
+        if header.get("h") and not self.replaying:
             if len(self.backlog) < MAX_BACKLOG:
                 self.backlog.append((header, payload))
             return
@@ -560,35 +545,32 @@ class ChatClient:
             out(f"{when} {who}: {text}")
 
     def show_history(self):
-        """/history: показать прошлые сообщения, которые сервер прислал при входе."""
         if not self.backlog:
             out(paint("История пуста.", 90))
             return
         self.replaying = True
         try:
-            out(paint("── прошлые сообщения ──", 90))
+            out(paint("--- прошлые сообщения ---", 90))
             for header, payload in list(self.backlog):
                 self.on_message(header, payload)
-            out(paint("───────────────────────", 90))
+            out(paint("-----------------------", 90))
         finally:
             self.replaying = False
 
     def panic(self):
-        """/panic: экстренно стереть чат у себя (у остальных ничего не меняется)."""
         with print_lock:
             State.missed.clear()
-            sys.stdout.write("\033[3J\033[2J\033[H")  # экран и прокрутка терминала
+            sys.stdout.write("\033[3J\033[2J\033[H")
             sys.stdout.flush()
         self.backlog.clear()
         self.offers.clear()
         if readline is not None:
             try:
-                readline.clear_history()  # то, что ты набирал, тоже
+                readline.clear_history()
             except Exception:
                 pass
 
     def nuke(self, arg):
-        """/nuke yes: выйти из чата и удалить клиент с этого компьютера."""
         if arg.strip().lower() != "yes":
             out(paint("[!] /nuke удалит клиент, downloads/, .git, .venv из папки чата и список известных серверов и закроет его. "
                       "Если уверен: /nuke yes", 91))
@@ -611,11 +593,11 @@ class ChatClient:
             except OSError:
                 pass
         try:
-            os.remove(transport.KNOWN_HOSTS)  # список серверов, к которым ты подключался
+            os.remove(transport.KNOWN_HOSTS)
         except OSError:
             pass
         try:
-            os.rmdir(APP_DIR)  # удалится, только если пуста
+            os.rmdir(APP_DIR)
         except OSError:
             pass
         if readline is not None:
@@ -626,7 +608,6 @@ class ChatClient:
         os._exit(0)
 
     def on_offer(self, sender, tid, payload):
-        """Кто-то хочет прислать файл. Ничего не пишем на диск, пока человек не согласится."""
         now = time.monotonic()
         self.offers = {n: o for n, o in self.offers.items() if now - o["time"] < OFFER_TTL}
         if len(self.offers) >= MAX_OFFERS:
@@ -665,7 +646,7 @@ class ChatClient:
             return None
         offer = self.offers.pop(n, None)
         if offer is None:
-            out(paint(f"[!] Нет предложения №{n}.", 91))
+            out(paint(f"[!] Нет предложения {n}.", 91))
         return offer
 
     def accept(self, arg):
@@ -696,7 +677,6 @@ class ChatClient:
         out(f"{stamp()} Отклонено: {offer['name']} от {offer['from']}")
 
     def on_file(self, kind, sender, tid, payload):
-        """Данные файла: приходят только если мы приняли предложение."""
         key = (sender, tid)
         state = self.incoming.get(key)
         if state is None:
@@ -708,7 +688,7 @@ class ChatClient:
                 if state["got"] > state["size"]:
                     raise ValueError("пришло больше, чем заявлено")
                 state["fh"].write(data)
-            else:  # fend
+            else:
                 if state["got"] != state["size"]:
                     raise ValueError("файл пришёл не целиком")
                 del self.incoming[key]
@@ -730,14 +710,13 @@ class ChatClient:
                 del self.incoming[key]
 
     def close(self):
-        """Сообщаем серверу, что уходим, и закрываем сокет, чтобы ник сразу освободился."""
         if self.closing:
             return
         self.closing = True
         try:
             self.send({"t": "bye"})
             if hasattr(self.sock, "flush"):
-                self.sock.flush(1.5)  # прощание должно уйти, не дожидаясь такта
+                self.sock.flush(1.5)
         except (OSError, ProtocolError):
             pass
         try:
@@ -795,7 +774,7 @@ class ChatClient:
             out(f"{stamp()} {paint(sym('⇧', '>'), 96)} {paint(name, 96)} ({human_size(size)}) отправлен ({wait['n']} чел.)")
         finally:
             self.waiting.pop(tid, None)
-            if not done:  # отказались, оборвали или не дождались: закрываем передачу на сервере
+            if not done:
                 try:
                     self.send({"t": "fend", "id": tid})
                 except (OSError, ProtocolError):
@@ -826,7 +805,7 @@ class ChatClient:
             if not arg:
                 return out("Использование: /flag <текст>")
             self.send_text(arg, "flag")
-            out(f"{stamp()} {paint('[flag →]', 93)} {paint(arg, 93)}")
+            out(f"{stamp()} {paint('[flag ->]', 93)} {paint(arg, 93)}")
         elif cmd == "/file":
             if arg:
                 self.send_file(arg)
@@ -852,12 +831,11 @@ class ChatClient:
             if not to or not text.strip():
                 return out("Использование: /w <ник> <текст>")
             self.send_text(text.strip(), to=to)
-            out(f"{stamp()} {paint('[лс → ' + to + ']', 95)} {text.strip()}")
+            out(f"{stamp()} {paint('[лс -> ' + to + ']', 95)} {text.strip()}")
         else:
             out(paint(f"[!] Неизвестная команда {cmd}, список: /help", 91))
 
     def toggle_hidden(self):
-        """Ctrl+C: спрятать чат за экраном "решаю CTF" или вернуть его."""
         if State.hidden:
             with print_lock:
                 State.hidden = False
@@ -869,13 +847,12 @@ class ChatClient:
             return
         lines, State.hidden_prompt, State.unknown = pick_screen()
         with print_lock:
-            State.hidden = True  # с этого момента out() ничего не печатает, только копит
+            State.hidden = True
             sys.stdout.write("\033[3J\033[2J\033[H")
             sys.stdout.flush()
         play_screen(lines)
 
     def run_shell(self):
-        """/b: чат спрятан, открыт настоящий шелл. Выйдешь из него командой exit, и чат вернётся."""
         if os.name == "nt":
             shell = os.environ.get("COMSPEC", "cmd.exe")
         else:
@@ -893,7 +870,7 @@ class ChatClient:
             sys.stdout.write("\033[3J\033[2J\033[H")
             sys.stdout.flush()
         saved = {}
-        for name in ("SIGINT", "SIGQUIT"):  # Ctrl+C и Ctrl+\\ должны достаться шеллу, а не нам
+        for name in ("SIGINT", "SIGQUIT"):
             if hasattr(signal, name):
                 saved[name] = signal.signal(getattr(signal, name), lambda *args: None)
         try:
@@ -936,9 +913,9 @@ class ChatClient:
                     text = line[1:] if line.startswith("//") else line
                     self.send_text(text)
                     out(f"{stamp()} {paint('Вы', 1)}: {text}")
-            except EOFError:  # Ctrl+D
+            except EOFError:
                 break
-            except (KeyboardInterrupt, BossKey):  # Ctrl+C или Ctrl+\\
+            except (KeyboardInterrupt, BossKey):
                 sys.stdout.write("\n")
                 self.toggle_hidden()
             except ProtocolError as exc:
@@ -970,7 +947,7 @@ def connect_and_login(host, port, nick, password, cover=1.0, trust_new=False):
             if not nick:
                 nick = input("Ваш ник: ").strip()
             send_frame(sock, {"t": "hello", "nick": nick, "proof": auth_proof(auth_key, nonce, nick)})
-            while True:  # пропускаем всё лишнее, ждём ответ на вход
+            while True:
                 frame = read_frame(sock)
                 if frame is None:
                     sys.exit("[!] Сервер закрыл соединение.")
@@ -980,7 +957,7 @@ def connect_and_login(host, port, nick, password, cover=1.0, trust_new=False):
             kind = header.get("t")
             if kind == "hello_ok":
                 sock.settimeout(None)
-                sock.set_cover(cover)  # со входа идёт ровный фоновый поток
+                sock.set_cover(cover)
                 users = [clean(u) for u in header.get("users", []) if isinstance(u, str)]
                 return sock, nick, users, cipher
             if kind == "auth_fail":
@@ -1000,9 +977,9 @@ def install_signals():
     def bye(signum, frame):
         raise SystemExit(0)
 
-    if hasattr(signal, "SIGQUIT"):  # Ctrl+\\ (не на Windows)
+    if hasattr(signal, "SIGQUIT"):
         signal.signal(signal.SIGQUIT, boss)
-    for name in ("SIGHUP", "SIGTERM"):  # закрыли окно терминала или kill
+    for name in ("SIGHUP", "SIGTERM"):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), bye)
 

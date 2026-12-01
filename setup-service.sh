@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Настраивает сервер чата как systemd-сервис: спрашивает пароль и порт, пишет unit и запускает.
-# Запуск:  bash setup-service.sh
 set -e
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -16,7 +14,7 @@ read -rp "Порт [5000]: " PORT; PORT="${PORT:-5000}"
 
 CAP=""
 if [ "$PORT" -lt 1024 ]; then
-    CAP="AmbientCapabilities=CAP_NET_BIND_SERVICE"  # разрешение занять порт ниже 1024, например 443
+    CAP="AmbientCapabilities=CAP_NET_BIND_SERVICE"
 fi
 
 if [ -n "$P" ]; then

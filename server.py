@@ -35,19 +35,19 @@ from protocol import (
 )
 
 MAX_CLIENTS = 25
-MAX_PENDING = 40  # соединений, которые ещё не вошли
-MAX_PER_IP = 10  # одновременных соединений с одного IP
-HANDSHAKE_TIMEOUT = 15  # на вход даётся столько секунд, потом соединение рвётся
-MAX_HELLO_TRIES = 5  # попыток выбрать ник за одно соединение
-AUTH_FAIL_LIMIT = 5  # столько неверных паролей с одного IP...
-AUTH_BAN_SECONDS = 300  # ...и IP блокируется на это время
-MAX_TRANSFERS = 3  # одновременных передач файлов от одного клиента
-FILE_QUEUE_SOFT = 4 * 1024 * 1024  # получатель файла с такой очередью сначала дочитывает, потом ему шлют дальше
-FILE_OFFER_TIMEOUT = 60  # столько секунд получатели решают, принимать ли файл
+MAX_PENDING = 40
+MAX_PER_IP = 10
+HANDSHAKE_TIMEOUT = 15
+MAX_HELLO_TRIES = 5
+AUTH_FAIL_LIMIT = 5
+AUTH_BAN_SECONDS = 300
+MAX_TRANSFERS = 3
+FILE_QUEUE_SOFT = 4 * 1024 * 1024
+FILE_OFFER_TIMEOUT = 60
 MIN_PASSWORD_LEN = 10
-BANDWIDTH = 8 * 1024 * 1024  # байт/с от одного клиента, дальше сервер притормаживает
+BANDWIDTH = 8 * 1024 * 1024
 BANDWIDTH_BURST = 4 * 1024 * 1024
-CHAT_RATE = 2.0  # сообщений в секунду в среднем (пачками до CHAT_BURST)
+CHAT_RATE = 2.0
 CHAT_BURST = 10
 FILE_TYPES = {"fstart", "fchunk", "fend"}
 REPLY_TYPES = {"faccept", "fdeny"}
@@ -59,12 +59,10 @@ def log(text):
 
 
 def canon(nick):
-    """Ники "Admin", "admin" и "ADMIN" считаются одним и тем же."""
     return unicodedata.normalize("NFKC", nick).casefold()
 
 
 class Bucket:
-    """Токен-бакет: пропускает всплески, но ограничивает среднюю скорость."""
 
     def __init__(self, rate, burst):
         self.rate = rate
@@ -85,7 +83,6 @@ class Bucket:
         return False
 
     def delay(self, cost):
-        """Списывает cost и говорит, сколько секунд надо подождать, чтобы не превысить скорость."""
         self._refill()
         self.tokens -= cost
         return 0.0 if self.tokens >= 0 else -self.tokens / self.rate
@@ -112,7 +109,6 @@ class Client:
         self.send(PING_FRAME)
 
     def send(self, data):
-        """В очередь на отправку, не блокируется. False, если получатель мёртв или не успевает читать."""
         try:
             self.sock.sendall(data)
             return True
@@ -123,7 +119,6 @@ class Client:
         self.send(pack_frame({"t": "sys", "kind": kind}, text.encode("utf-8")))
 
     def close(self, flush=0.0):
-        """flush: сколько секунд дать на досылку накопленного (прощальные сообщения, ответы об ошибках)."""
         sock = self.sock
         if flush and hasattr(sock, "flush"):
             try:
@@ -142,13 +137,12 @@ class ChatServer:
         if ctx is None:
             raise ValueError("нужен TLS-контекст (см. transport.server_context)")
         self.ctx = ctx
-        self.cover = cover  # секунд между фоновыми ячейками, 0 = только выравнивание длины
-        self.open_login = open_login  # вход без проверки пароля, шифрование остаётся на клиентах
+        self.cover = cover
+        self.open_login = open_login
         self.salt = secrets.token_bytes(SALT_LEN)
-        # Пароль дальше не храним: остаётся только ключ для проверки входа.
         _, self.auth_key = derive_keys(password, self.salt)
-        self.clients = {}  # canon(ник) -> Client
-        self.pending = set()  # соединения, которые ещё не вошли
+        self.clients = {}
+        self.pending = set()
         self.per_ip = {}
         self.fails = {}
         self.banned = {}
@@ -159,8 +153,6 @@ class ChatServer:
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind((host, port))
         self.sock.listen(MAX_CLIENTS)
-
-    # ---- рассылка ----
 
     def broadcast(self, data, skip=None):
         with self.lock:
@@ -177,8 +169,6 @@ class ChatServer:
         with self.lock:
             return sorted(c.nick for c in self.clients.values())
 
-    # ---- ники ----
-
     @staticmethod
     def check_nick(nick):
         if not isinstance(nick, str) or not nick.strip():
@@ -190,7 +180,6 @@ class ChatServer:
         return None
 
     def is_alive(self, other):
-        """Пингуем владельца ника и ждём любой кадр в ответ."""
         before = other.last_seen
         other.ping()
         deadline = time.monotonic() + PROBE_WAIT
@@ -209,7 +198,6 @@ class ChatServer:
         other.close()
 
     def claim_nick(self, client, nick):
-        """None, если ник теперь наш; иначе текст ошибки ('full', если сервер переполнен)."""
         key = canon(nick)
         for _ in range(2):
             with self.lock:
@@ -225,8 +213,6 @@ class ChatServer:
                 return "Этот ник уже занят."
             self.evict(holder)
         return "Этот ник уже занят."
-
-    # ---- защита от подбора пароля и флуда ----
 
     def admit(self, client):
         ip = client.address[0]
@@ -253,7 +239,7 @@ class ChatServer:
             if banned:
                 self.banned[ip] = now + AUTH_BAN_SECONDS
                 del self.fails[ip]
-            if len(self.fails) > 5000:  # не даём словарю расти бесконечно
+            if len(self.fails) > 5000:
                 self.fails = {k: v for k, v in self.fails.items() if now - v[-1] < AUTH_BAN_SECONDS}
         log(f"[!] неверный пароль от {ip}" + (f", IP заблокирован на {AUTH_BAN_SECONDS} с" if banned else ""))
 
@@ -262,8 +248,6 @@ class ChatServer:
         if now - client.last_warn > 5:
             client.last_warn = now
             client.info("Слишком часто, подожди секунду.", "error")
-
-    # ---- вход ----
 
     def handshake(self, client):
         nonce = secrets.token_bytes(16)
@@ -276,7 +260,6 @@ class ChatServer:
             nick, proof = header.get("nick"), header.get("proof")
             if not isinstance(nick, str) or not isinstance(proof, str):
                 return False
-            # Пароль проверяем раньше всего остального: чужак не узнает ничего про ники.
             expected = auth_proof(self.auth_key, nonce, nick)
             if not self.open_login and not hmac.compare_digest(expected.encode(), proof.encode("utf-8", "replace")):
                 self.auth_failed(client.address[0])
@@ -284,7 +267,7 @@ class ChatServer:
                 client.send(pack_frame({"t": "auth_fail"}))
                 return False
             client.touch()
-            client.connected = time.monotonic()  # на выбор ника даётся ещё HANDSHAKE_TIMEOUT
+            client.connected = time.monotonic()
             error = self.check_nick(nick)
             if error is None:
                 error = self.claim_nick(client, nick)
@@ -301,8 +284,6 @@ class ChatServer:
             client.send(pack_frame({"t": "hello_err", "reason": error}))
         return False
 
-    # ---- обработка кадров ----
-
     def on_message(self, client, header, payload):
         kind = header.get("k") if header.get("k") in ("msg", "me", "flag") else "msg"
         out = {"t": "msg", "k": kind, "from": client.nick, "ts": int(time.time())}
@@ -317,7 +298,7 @@ class ChatServer:
                 return
             target.send(pack_frame({**out, "pm": 1}, payload))
             return
-        if kind != "flag":  # флаги нигде не оседают: ни в истории, ни в логе
+        if kind != "flag":
             with self.lock:
                 self.history.append(pack_frame({**out, "h": 1}, payload))
         self.broadcast(pack_frame(out, payload), skip=client)
@@ -329,7 +310,7 @@ class ChatServer:
             new_key, old_key = canon(new), canon(old)
             with self.lock:
                 if self.clients.get(old_key) is not client:
-                    return  # нас уже выкинули
+                    return
                 holder = self.clients.get(new_key)
                 if holder is not None and holder is not client:
                     error = "Этот ник уже занят."
@@ -355,7 +336,7 @@ class ChatServer:
     def send_to(self, keys, data, patient=False):
         with self.lock:
             targets = [self.clients[k] for k in keys if k in self.clients]
-        if patient:  # данные файла: даём медленному получателю разгрести очередь, а не рвём ему связь
+        if patient:
             deadline = time.monotonic() + 30
             for c in targets:
                 while c.sock.backlog() > FILE_QUEUE_SOFT and time.monotonic() < deadline:
@@ -365,7 +346,6 @@ class ChatServer:
                 c.close()
 
     def finish_offer(self, sender, tid):
-        """Все ответили (или время вышло): сообщаем отправителю, сколько человек согласилось."""
         with self.lock:
             tr = sender.transfers.get(tid)
             if tr is None or tr["go"]:
@@ -377,7 +357,6 @@ class ChatServer:
         sender.send(pack_frame({"t": "fgo", "id": tid, "n": accepted}))
 
     def forget_receiver(self, key):
-        """Получатель ушёл: больше не ждём его ответа."""
         todo = []
         with self.lock:
             for c in self.clients.values():
@@ -394,7 +373,6 @@ class ChatServer:
             return [t for t, tr in client.transfers.items() if not tr["go"] and now - tr["t0"] > FILE_OFFER_TIMEOUT]
 
     def relay_file(self, client, kind, header, payload):
-        """Файл уходит только тем, кто его принял. Сначала предложение (fstart), потом ответы получателей."""
         tid = header.get("id")
         if not isinstance(tid, str) or not 0 < len(tid) <= 32:
             return
@@ -426,21 +404,20 @@ class ChatServer:
                 return
             if kind == "fchunk":
                 if not tr["go"]:
-                    return  # данные до разрешения получателей не принимаем
+                    return
                 if len(payload) > MAX_CHUNK_PAYLOAD:
                     raise ProtocolError("слишком большой кусок файла")
                 tr["bytes"] += len(payload)
                 if tr["bytes"] > MAX_RELAY_BYTES:
                     raise ProtocolError("файл слишком большой")
                 receivers = set(tr["accepted"])
-            else:  # fend
+            else:
                 del client.transfers[tid]
                 receivers = set(tr["accepted"]) if tr["go"] else set()
         if receivers:
             self.send_to(receivers, pack_frame({"t": kind, "from": client.nick, "id": tid}, payload), patient=True)
 
     def on_file_reply(self, client, kind, header):
-        """Получатель принял или отклонил предложенный файл."""
         tid, to = header.get("id"), header.get("to")
         if not isinstance(tid, str) or not isinstance(to, str) or len(tid) > 32:
             return
@@ -455,7 +432,7 @@ class ChatServer:
                 if kind == "faccept":
                     tr["accepted"].add(key)
                 done = not tr["pending"]
-        if not valid:  # поздно или передача отменена, пусть получатель не ждёт зря
+        if not valid:
             client.send(pack_frame({"t": "fgone", "id": tid, "from": to}))
             return
         sender.send(pack_frame({"t": "fack", "id": tid, "from": client.nick, "ok": kind == "faccept"}))
@@ -463,7 +440,6 @@ class ChatServer:
             self.finish_offer(sender, tid)
 
     def secure(self, client):
-        """TLS-рукопожатие, потом ячейки. Не TLS (сканер, браузер) молча закрываем."""
         tls = client.sock
         try:
             tls.settimeout(HANDSHAKE_TIMEOUT)
@@ -478,7 +454,7 @@ class ChatServer:
         try:
             if not self.secure(client) or not self.handshake(client):
                 return
-            client.sock.set_cover(self.cover)  # со входа начинается ровный фоновый поток
+            client.sock.set_cover(self.cover)
             nick = client.nick
             log(f"[+] {nick} подключился ({client.address[0]})")
             self.system(f"{nick} присоединился к чату.", "join", skip=client, nick=nick)
@@ -491,7 +467,7 @@ class ChatServer:
                 kind = header.get("t")
                 wait = client.bandwidth.delay(len(payload) + 64)
                 if wait > 0:
-                    time.sleep(min(wait, 5))  # притормаживаем, TCP передаст это отправителю
+                    time.sleep(min(wait, 5))
                 if kind == "bye":
                     break
                 if kind in ("msg", "nick", "users", "fstart", "faccept", "fdeny") and not client.chat.allow():
@@ -513,7 +489,7 @@ class ChatServer:
             client.info(f"Ошибка протокола: {exc}", "error")
         except OSError:
             pass
-        except Exception as exc:  # чужой кадр не должен ронять поток с трейсбэком
+        except Exception as exc:
             log(f"[!] ошибка при обработке {client.address[0]}: {type(exc).__name__}: {exc}")
         finally:
             self.remove(client)
@@ -541,7 +517,6 @@ class ChatServer:
             self.system(f"{nick} покинул чат.", "leave", nick=nick)
 
     def watchdog(self):
-        """Раз в PING_INTERVAL пингует вошедших, выкидывает молчунов и тех, кто завис на входе."""
         while True:
             time.sleep(PING_INTERVAL)
             now = time.monotonic()
@@ -566,7 +541,7 @@ class ChatServer:
         while True:
             try:
                 sock, address = self.sock.accept()
-            except OSError as exc:  # например, кончились файловые дескрипторы
+            except OSError as exc:
                 log(f"[!] accept: {exc}")
                 time.sleep(0.5)
                 continue
@@ -622,7 +597,7 @@ def main():
     parser.add_argument(
         "--allow-weak-password",
         action="store_true",
-        help=argparse.SUPPRESS,  # оставлен для совместимости, короткие пароли теперь разрешены всегда
+        help=argparse.SUPPRESS,
     )
     args = parser.parse_args()
     if args.no_password:

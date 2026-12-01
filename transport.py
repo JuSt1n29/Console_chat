@@ -1,13 +1,3 @@
-"""Транспорт: TLS 1.3 + ячейки фиксированного размера + фоновый поток.
-
-Что видит тот, кто смотрит трафик (Wireshark, провайдер, роутер):
-  * TLS 1.3: ников, типов сообщений, имён файлов и адресатов личек не видно.
-  * Все данные нарезаются на ячейки одного размера: длина сообщения не видна.
-  * Раз в `tick` секунд уходит ровно одна ячейка: с текстом или пустая. Сообщения короче
-    ячейки неотличимы от фонового шума, не видно, когда ты пишешь и пишешь ли вообще.
-Что остаётся видно: IP-адрес сервера, сам факт соединения, общий объём и крупные передачи
-(файлы, сообщения длиннее ~1 КБ).
-"""
 import hashlib
 import json
 import os
@@ -22,9 +12,9 @@ import time
 from datetime import datetime, timedelta, timezone
 
 CELL_SIZE = 1024
-CELL_PAYLOAD = CELL_SIZE - 2  # 2 байта на длину настоящих данных в ячейке
-MAX_OUTBUF = 48 * 1024 * 1024  # сервер: получатель с такой очередью считается безнадёжно медленным
-SOFT_OUTBUF = 2 * 1024 * 1024  # клиент: при такой очереди send() ждёт, как обычный блокирующий сокет
+CELL_PAYLOAD = CELL_SIZE - 2
+MAX_OUTBUF = 48 * 1024 * 1024
+SOFT_OUTBUF = 2 * 1024 * 1024
 MAX_INBUF = 64 * 1024 * 1024
 WBUF_LIMIT = 256 * 1024
 POLL = 0.02
@@ -36,7 +26,6 @@ class TrustError(Exception):
 
 
 class CellSocket:
-    """Оборачивает (TLS-)сокет. Интерфейс как у обычного: sendall, recv, settimeout, shutdown, close."""
 
     def __init__(self, raw, tick=0.0, backpressure=False):
         self.raw = raw
@@ -45,8 +34,8 @@ class CellSocket:
         self.backpressure = backpressure
         self.timeout = None
         self.cond = threading.Condition()
-        self.out = bytearray()  # байты от приложения, ещё не нарезанные на ячейки
-        self.inb = bytearray()  # принятые настоящие байты для recv()
+        self.out = bytearray()
+        self.inb = bytearray()
         self.closed = False
         self.flushing = False
         self._rx = bytearray()
@@ -54,13 +43,10 @@ class CellSocket:
         self._next = time.monotonic() + self._interval()
         threading.Thread(target=self._run, daemon=True).start()
 
-    # ---- интерфейс сокета ----
-
     def settimeout(self, value):
         self.timeout = value
 
     def set_cover(self, tick):
-        """Включает (tick > 0) или выключает (0) фоновый поток."""
         with self.cond:
             self.tick = float(tick)
             self._next = time.monotonic() + self._interval()
@@ -94,7 +80,6 @@ class CellSocket:
             return data
 
     def flush(self, timeout=1.0):
-        """Отправить накопленное сейчас, не дожидаясь следующего такта."""
         with self.cond:
             self.flushing = True
             end = time.monotonic() + timeout
@@ -113,8 +98,6 @@ class CellSocket:
     def shutdown(self, how=None):
         self.close()
 
-    # ---- внутреннее ----
-
     def _interval(self):
         return self.tick * random.uniform(0.7, 1.3) if self.tick > 0 else 0.0
 
@@ -128,7 +111,7 @@ class CellSocket:
         with self.cond:
             room = (WBUF_LIMIT - len(self._wbuf)) // CELL_SIZE
             full = min(len(self.out) // CELL_PAYLOAD, max(room, 0))
-            if full:  # полные ячейки уходят сразу, одним куском
+            if full:
                 chunk = bytes(self.out[:full * CELL_PAYLOAD])
                 del self.out[:full * CELL_PAYLOAD]
                 for i in range(full):
@@ -138,7 +121,7 @@ class CellSocket:
                 return
             on_tick = self.tick > 0 and now >= self._next
             if on_tick or (self.tick <= 0 and self.out) or (self.flushing and self.out):
-                self._cell(min(len(self.out), CELL_PAYLOAD))  # с текстом или пустая, снаружи не отличить
+                self._cell(min(len(self.out), CELL_PAYLOAD))
             if on_tick:
                 self._next = now + self._interval()
 
@@ -166,7 +149,7 @@ class CellSocket:
                 data = self.raw.recv(65536)
             except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError, InterruptedError):
                 return True
-            except OSError:  # включает ssl.SSLError и сброс соединения
+            except OSError:
                 return False
             if not data:
                 return False
@@ -217,14 +200,11 @@ class CellSocket:
                 pass
 
 
-# ---- сертификат сервера ----
-
 def default_tls_dir():
     return os.path.join(os.path.expanduser("~"), ".console_chat")
 
 
 def ensure_cert(directory):
-    """Самоподписанный сертификат сервера. Лежит вне репозитория, чтобы ключ не попал в git."""
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
@@ -270,12 +250,10 @@ def pretty_fp(fp):
 
 def server_context(crt, key):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_3  # в TLS 1.3 даже сертификат передаётся зашифрованным
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.load_cert_chain(crt, key)
     return ctx
 
-
-# ---- клиентская сторона ----
 
 def _known_load(path):
     try:
@@ -287,7 +265,6 @@ def _known_load(path):
 
 
 def check_known_host(label, fp, trust_new=False, ask=input, path=None):
-    """Как в SSH: первый раз запоминаем отпечаток сервера, потом сверяем."""
     path = path or KNOWN_HOSTS
     known = _known_load(path)
     if label in known:
@@ -310,14 +287,13 @@ def check_known_host(label, fp, trust_new=False, ask=input, path=None):
 
 
 def connect(host, port, trust_new=False, ask=input, known_path=None, timeout=10):
-    """TCP + TLS 1.3 + проверка отпечатка. Возвращает CellSocket (пока без фонового потока)."""
     raw = socket.create_connection((host, port), timeout=timeout)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname = False  # сервер самоподписанный, вместо имени сверяем отпечаток
+    ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     try:
-        tls = ctx.wrap_socket(raw)  # без SNI: имя сервера в открытом виде не уходит
+        tls = ctx.wrap_socket(raw)
     except (ssl.SSLError, OSError):
         raw.close()
         raise
