@@ -4,7 +4,7 @@ import hmac
 import os
 import secrets
 import socket
-import struct
+import ssl
 import sys
 import threading
 import time
@@ -12,6 +12,7 @@ import unicodedata
 from collections import deque
 from datetime import datetime
 
+from transport import CellSocket, cert_fingerprint, default_tls_dir, ensure_cert, pretty_fp, server_context
 from protocol import (
     DEFAULT_PORT,
     HISTORY_SIZE,
@@ -40,8 +41,8 @@ HANDSHAKE_TIMEOUT = 15  # на вход даётся столько секунд
 MAX_HELLO_TRIES = 5  # попыток выбрать ник за одно соединение
 AUTH_FAIL_LIMIT = 5  # столько неверных паролей с одного IP...
 AUTH_BAN_SECONDS = 300  # ...и IP блокируется на это время
-SEND_TIMEOUT = 15  # если клиент не принимает данные столько секунд, отключаем
 MAX_TRANSFERS = 3  # одновременных передач файлов от одного клиента
+FILE_QUEUE_SOFT = 4 * 1024 * 1024  # получатель файла с такой очередью сначала дочитывает, потом ему шлют дальше
 FILE_OFFER_TIMEOUT = 60  # столько секунд получатели решают, принимать ли файл
 MIN_PASSWORD_LEN = 10
 BANDWIDTH = 8 * 1024 * 1024  # байт/с от одного клиента, дальше сервер притормаживает
@@ -95,7 +96,6 @@ class Client:
         self.sock = sock
         self.address = address
         self.nick = None
-        self.lock = threading.Lock()
         self.connected = time.monotonic()
         self.last_seen = self.connected
         self.evicted = False
@@ -109,44 +109,40 @@ class Client:
         self.last_seen = time.monotonic()
 
     def ping(self):
-        """Не блокируемся на зависшем клиенте: если сокет занят, пропускаем этот раунд."""
-        if not self.lock.acquire(blocking=False):
-            return
-        try:
-            data = PING_FRAME
-            sent = self.sock.send(data, getattr(socket, "MSG_DONTWAIT", 0))
-            if sent < len(data):
-                self.sock.sendall(data[sent:])
-        except OSError:  # включает BlockingIOError
-            pass
-        finally:
-            self.lock.release()
+        self.send(PING_FRAME)
 
     def send(self, data):
-        with self.lock:
-            try:
-                self.sock.sendall(data)
-                return True
-            except OSError:
-                return False
+        """В очередь на отправку, не блокируется. False, если получатель мёртв или не успевает читать."""
+        try:
+            self.sock.sendall(data)
+            return True
+        except OSError:
+            return False
 
     def info(self, text, kind="info"):
         self.send(pack_frame({"t": "sys", "kind": kind}, text.encode("utf-8")))
 
-    def close(self):
-        # shutdown будит поток, который висит в recv() на этом сокете
-        try:
-            self.sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        try:
-            self.sock.close()
-        except OSError:
-            pass
+    def close(self, flush=0.0):
+        """flush: сколько секунд дать на досылку накопленного (прощальные сообщения, ответы об ошибках)."""
+        sock = self.sock
+        if flush and hasattr(sock, "flush"):
+            try:
+                sock.flush(flush)
+            except Exception:
+                pass
+        for method in (lambda: sock.shutdown(socket.SHUT_RDWR), sock.close):
+            try:
+                method()
+            except OSError:
+                pass
 
 
 class ChatServer:
-    def __init__(self, host, port, password, open_login=False):
+    def __init__(self, host, port, password, open_login=False, ctx=None, cover=0.0):
+        if ctx is None:
+            raise ValueError("нужен TLS-контекст (см. transport.server_context)")
+        self.ctx = ctx
+        self.cover = cover  # секунд между фоновыми ячейками, 0 = только выравнивание длины
         self.open_login = open_login  # вход без проверки пароля, шифрование остаётся на клиентах
         self.salt = secrets.token_bytes(SALT_LEN)
         # Пароль дальше не храним: остаётся только ключ для проверки входа.
@@ -356,9 +352,14 @@ class ChatServer:
             log(f"[~] {old} теперь {new}")
             self.system(f"{old} теперь известен как {new}.", "rename")
 
-    def send_to(self, keys, data):
+    def send_to(self, keys, data, patient=False):
         with self.lock:
             targets = [self.clients[k] for k in keys if k in self.clients]
+        if patient:  # данные файла: даём медленному получателю разгрести очередь, а не рвём ему связь
+            deadline = time.monotonic() + 30
+            for c in targets:
+                while c.sock.backlog() > FILE_QUEUE_SOFT and time.monotonic() < deadline:
+                    time.sleep(0.02)
         for c in targets:
             if not c.send(data):
                 c.close()
@@ -436,7 +437,7 @@ class ChatServer:
                 del client.transfers[tid]
                 receivers = set(tr["accepted"]) if tr["go"] else set()
         if receivers:
-            self.send_to(receivers, pack_frame({"t": kind, "from": client.nick, "id": tid}, payload))
+            self.send_to(receivers, pack_frame({"t": kind, "from": client.nick, "id": tid}, payload), patient=True)
 
     def on_file_reply(self, client, kind, header):
         """Получатель принял или отклонил предложенный файл."""
@@ -461,10 +462,23 @@ class ChatServer:
         if done:
             self.finish_offer(sender, tid)
 
+    def secure(self, client):
+        """TLS-рукопожатие, потом ячейки. Не TLS (сканер, браузер) молча закрываем."""
+        tls = client.sock
+        try:
+            tls.settimeout(HANDSHAKE_TIMEOUT)
+            tls.do_handshake()
+            tls.settimeout(None)
+        except (ssl.SSLError, OSError):
+            return False
+        client.sock = CellSocket(tls, 0.0)
+        return True
+
     def handle(self, client):
         try:
-            if not self.handshake(client):
+            if not self.secure(client) or not self.handshake(client):
                 return
+            client.sock.set_cover(self.cover)  # со входа начинается ровный фоновый поток
             nick = client.nick
             log(f"[+] {nick} подключился ({client.address[0]})")
             self.system(f"{nick} присоединился к чату.", "join", skip=client, nick=nick)
@@ -520,7 +534,7 @@ class ChatServer:
                 del self.clients[canon(nick)]
             else:
                 nick = None
-        client.close()
+        client.close(flush=0.3)
         if nick and not client.evicted:
             self.forget_receiver(canon(nick))
             log(f"[-] {nick} отключился")
@@ -556,19 +570,20 @@ class ChatServer:
                 log(f"[!] accept: {exc}")
                 time.sleep(0.5)
                 continue
-            client = Client(sock, address)
-            if not self.admit(client):
-                client.close()
-                continue
             try:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
                 for name, value in (("TCP_KEEPIDLE", 30), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3)):
                     if hasattr(socket, name):
                         sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
-                try:  # отправка не должна вечно висеть на клиенте, который не читает
-                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("ll", SEND_TIMEOUT, 0))
-                except (OSError, struct.error):
-                    pass
+                tls = self.ctx.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
+            except (OSError, ssl.SSLError):
+                sock.close()
+                continue
+            client = Client(tls, address)
+            if not self.admit(client):
+                client.close()
+                continue
+            try:
                 threading.Thread(target=self.handle, args=(client,), daemon=True).start()
             except (OSError, RuntimeError):
                 self.remove(client)
@@ -593,6 +608,12 @@ def main():
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("-p", "--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--password-file", help="файл с паролем чата (лучше с правами 600)")
+    parser.add_argument("--tls-dir", default=default_tls_dir(), help="где лежит сертификат сервера (создаётся сам)")
+    parser.add_argument(
+        "--cover", type=float, default=1.0,
+        help="раз во сколько секунд слать фоновую ячейку, чтобы нельзя было понять, когда идёт переписка "
+             "(по умолчанию 1, около 90 МБ в сутки на клиента, 0 = выключить)",
+    )
     parser.add_argument(
         "--no-password",
         action="store_true",
@@ -617,7 +638,12 @@ def main():
     if password and len(password) < MIN_PASSWORD_LEN:
         log(f"[!] Пароль из {len(password)} символов: работает, но подбирается быстро.")
     try:
-        ChatServer(args.host, args.port, password, open_login=args.no_password).serve()
+        crt, key = ensure_cert(args.tls_dir)
+        log(f"Отпечаток TLS (SHA-256): {pretty_fp(cert_fingerprint(crt))}")
+        ChatServer(
+            args.host, args.port, password, open_login=args.no_password,
+            ctx=server_context(crt, key), cover=max(args.cover, 0.0),
+        ).serve()
     except KeyboardInterrupt:
         log("Сервер остановлен.")
     except OSError as exc:

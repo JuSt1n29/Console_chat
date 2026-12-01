@@ -17,6 +17,7 @@ from datetime import datetime, timedelta
 
 from cryptography.fernet import InvalidToken
 
+import transport
 from protocol import (
     CHUNK_SIZE,
     DEFAULT_PORT,
@@ -44,7 +45,7 @@ DOWNLOAD_DIR = os.path.join(APP_DIR, "downloads")  # всегда рядом с 
 # Что удаляет /nuke yes. Только эти имена, а не вся папка целиком: если клиент лежит
 # в домашней папке, остальное твоё останется нетронутым.
 NUKE_ITEMS = (
-    "client.py", "protocol.py", "server.py", "setup-service.sh", "README.md", "LICENSE",
+    "client.py", "protocol.py", "transport.py", "server.py", "setup-service.sh", "README.md", "LICENSE",
     "requirements.txt", ".gitignore", "images", "downloads", "__pycache__", ".git", ".venv",
 )
 MAX_BACKLOG = 100  # сколько сообщений истории держим в памяти до /history
@@ -589,7 +590,7 @@ class ChatClient:
     def nuke(self, arg):
         """/nuke yes: выйти из чата и удалить клиент с этого компьютера."""
         if arg.strip().lower() != "yes":
-            out(paint("[!] /nuke удалит клиент, downloads/, .git и .venv из папки чата и закроет его. "
+            out(paint("[!] /nuke удалит клиент, downloads/, .git, .venv из папки чата и список известных серверов и закроет его. "
                       "Если уверен: /nuke yes", 91))
             return
         self.close()
@@ -609,6 +610,10 @@ class ChatClient:
                     os.remove(path)
             except OSError:
                 pass
+        try:
+            os.remove(transport.KNOWN_HOSTS)  # список серверов, к которым ты подключался
+        except OSError:
+            pass
         try:
             os.rmdir(APP_DIR)  # удалится, только если пуста
         except OSError:
@@ -731,6 +736,8 @@ class ChatClient:
         self.closing = True
         try:
             self.send({"t": "bye"})
+            if hasattr(self.sock, "flush"):
+                self.sock.flush(1.5)  # прощание должно уйти, не дожидаясь такта
         except (OSError, ProtocolError):
             pass
         try:
@@ -942,9 +949,9 @@ class ChatClient:
         self.close()
 
 
-def connect_and_login(host, port, nick, password):
+def connect_and_login(host, port, nick, password, cover=1.0, trust_new=False):
     try:
-        sock = socket.create_connection((host, port), timeout=10)
+        sock = transport.connect(host, port, trust_new=trust_new)
         sock.settimeout(20)
         frame = read_frame(sock)
         header = frame[0] if frame else {}
@@ -953,6 +960,8 @@ def connect_and_login(host, port, nick, password):
         salt, nonce = bytes.fromhex(header["salt"]), bytes.fromhex(header["nonce"])
         if len(salt) != SALT_LEN:
             sys.exit("[!] Сервер прислал некорректные данные для входа.")
+    except transport.TrustError as exc:
+        sys.exit(f"[!] {clean(exc)}")
     except (OSError, ProtocolError, KeyError, ValueError, TypeError) as exc:
         sys.exit(f"[!] Не удалось подключиться к {host}:{port}: {clean(exc)}")
     cipher, auth_key = derive_keys(password, salt)
@@ -971,6 +980,7 @@ def connect_and_login(host, port, nick, password):
             kind = header.get("t")
             if kind == "hello_ok":
                 sock.settimeout(None)
+                sock.set_cover(cover)  # со входа идёт ровный фоновый поток
                 users = [clean(u) for u in header.get("users", []) if isinstance(u, str)]
                 return sock, nick, users, cipher
             if kind == "auth_fail":
@@ -1003,6 +1013,12 @@ def main():
     parser.add_argument("-p", "--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("-n", "--nick")
     parser.add_argument("-s", "--stealth", action="store_true")
+    parser.add_argument(
+        "--cover", type=float, default=1.0,
+        help="раз во сколько секунд слать фоновую ячейку, чтобы по трафику нельзя было понять, когда ты пишешь "
+             "(по умолчанию 1, около 90 МБ в сутки, 0 = выключить)",
+    )
+    parser.add_argument("--trust-new", action="store_true", help="запомнить отпечаток нового сервера без вопроса")
     args = parser.parse_args()
     if args.stealth:
         set_stealth(True)
@@ -1014,7 +1030,7 @@ def main():
         sys.exit(f"[!] Ник слишком длинный, максимум {MAX_NICK_LEN}.")
     try:
         nick = args.nick or input("Ваш ник: ").strip()
-        sock, nick, users, cipher = connect_and_login(host, args.port, nick, password)
+        sock, nick, users, cipher = connect_and_login(host, args.port, nick, password, max(args.cover, 0.0), args.trust_new)
     except KeyboardInterrupt:
         sys.exit(1)
     client = ChatClient(sock, cipher, nick)

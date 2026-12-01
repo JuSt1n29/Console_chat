@@ -115,7 +115,7 @@ History lives in the server's memory and is encrypted too. Restart the server an
 * Limits: 10 connections per IP, 15 s to log in, small frames before login, rate limit on messages (about 2/s) and on bandwidth (8 MB/s), max 3 transfers at a time per client, frames and files are size-checked on the server.
 * Clients strip terminal control characters from everything other people send (messages, nicks, file names), so nobody can clear your screen or fake lines with escape codes.
 * Files are only sent to people who accepted them, one by one, and nothing touches the disk before `/accept`. They go to `downloads/` with a sanitized name, never overwrite anything, and are dropped if they are bigger than announced or incomplete. Unanswered offers expire after 60 s.
-* The traffic is **not** TLS. Message text and files stay encrypted, but nicks, timing and who talks to whom are visible on the network, and an active man-in-the-middle can replay or drop frames. For anything serious run it over Tailscale/WireGuard, or restrict the port in the firewall to known IPs.
+* The connection is TLS 1.3 with a pinned certificate (details below), so a network observer sees no nicks, message types, recipients or file names.
 * Use a long password (a few random words). Anyone who records a login handshake can try to guess a weak password offline.
 
 * The server pings every client every 10 s and drops anyone silent for 35 s (closed laptop, dead network, `Ctrl+Z`). A nick held by a dead connection is freed when someone tries to take it.
@@ -124,3 +124,20 @@ History lives in the server's memory and is encrypted too. Restart the server an
 ## License
 
 MIT
+
+## Traffic privacy
+
+What someone watching the network (Wireshark, your ISP, a router) can and can't see.
+
+* **TLS 1.3.** The server creates a self-signed certificate on first start (in `~/.console_chat/`, outside the repository) and prints its SHA-256 fingerprint. The client asks you to confirm that fingerprint the first time it meets a server, remembers it (like SSH, in `~/.console_chat_known_hosts`) and refuses to connect if it ever changes. `--trust-new` skips the question.
+* **Fixed-size cells.** Everything is cut into 1 KB cells, so message length is not visible.
+* **Constant background stream.** After login each side sends one cell every second (give or take 30%), with text or empty. A message under about 1 KB looks exactly like background noise: from the outside you can't tell when anyone writes, or whether they write at all. Cost: about 90 MB per day in each direction per client, and a message waits up to ~1.3 s for the next cell. Tune with `--cover SECONDS` on the server and on the clients (`0` turns the stream off but keeps the fixed-size cells).
+* **Port.** A TLS service on 443 blends in with ordinary HTTPS. `bash setup-service.sh` accepts 443 and sets up the permission for it. Open the port in the GCP firewall.
+
+What it does **not** hide:
+
+* the server's IP address and the fact that you connect to it (use a VPN, Tailscale or Tor if that matters);
+* total volume, and anything big: files and messages longer than ~1 KB show up as bursts;
+* anything the server sees. It knows who writes to whom, because it has to route messages. Only the message text is hidden from it.
+
+A traffic analyst who watches both your connection and the server at the same time can still correlate some things. For most threats (a curious network admin, Wireshark on the same Wi-Fi) the three layers above are enough.

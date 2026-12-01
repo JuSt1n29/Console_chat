@@ -14,6 +14,11 @@ SUDO="${SUDO-sudo}"
 read -rsp "Пароль чата (любой; просто Enter = без проверки пароля): " P; echo
 read -rp "Порт [5000]: " PORT; PORT="${PORT:-5000}"
 
+CAP=""
+if [ "$PORT" -lt 1024 ]; then
+    CAP="AmbientCapabilities=CAP_NET_BIND_SERVICE"  # разрешение занять порт ниже 1024, например 443
+fi
+
 if [ -n "$P" ]; then
     printf '%s\n' "$P" > "$PWFILE"
     chmod 600 "$PWFILE"
@@ -35,6 +40,7 @@ WorkingDirectory=$DIR
 ExecStart=$PY server.py -p $PORT $ARGS
 Restart=always
 RestartSec=5
+$CAP
 
 [Install]
 WantedBy=multi-user.target
